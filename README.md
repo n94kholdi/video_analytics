@@ -251,6 +251,21 @@ Normalized `(0, 0)` and `(1, 1)` map to inclusive pixel corners `(0, 0)` and
 validated calibration containing at least four non-degenerate image/ground
 correspondences.
 
+### Parallel fruit quality
+
+`POST /api/v1/fruit-quality` accepts an optional multipart `roi_polygon` JSON
+string (`[[x, y], ...]`). With it, Qwen runs once on the cropped, masked pallet
+region and returns the region verdict plus `roi_crop_box` and
+`roi_crop_thumbnail`, without needing a counting result first. This lets the
+dashboard run fruit sizing and quality on the same captured frame at the same
+time.
+
+`POST /api/v1/fruit-quality/merge` takes the finished `quality` and
+`counting_result` JSON objects and distributes the region score across the
+counted fruits with `build_estimated_per_fruit_scores`. It does not load a
+model and does not touch the GPU. `filter_outside_roi` limits the merge to
+fruits whose center is inside the pallet polygon.
+
 ## Dependencies
 
 The base dependency set is CPU-capable: NumPy, ONNX Runtime, OpenCV Headless,

@@ -401,6 +401,131 @@ def build_estimated_per_fruit_scores(
     return items
 
 
+def _counting_context(
+    counting_result: dict[str, Any],
+    *,
+    frame_width: int,
+    frame_height: int,
+) -> tuple[list[dict[str, Any]], list[list[float]], int, int]:
+    """Normalize one counting result into fruit records and pallet geometry."""
+
+    counting_frames = counting_result.get("frames")
+    first_counting_frame = (
+        counting_frames[0]
+        if isinstance(counting_frames, list) and counting_frames and isinstance(counting_frames[0], dict)
+        else counting_result
+    )
+    raw_fruits = (
+        first_counting_frame.get("fruits")
+        if isinstance(first_counting_frame.get("fruits"), list)
+        else counting_result.get("detections", [])
+    )
+    if not isinstance(raw_fruits, list):
+        raw_fruits = []
+
+    pallet_polygon = (
+        first_counting_frame.get("pallet_polygon")
+        or counting_result.get("pallet_polygon")
+        or []
+    )
+    image_width = first_counting_frame.get("image_width") or frame_width
+    image_height = first_counting_frame.get("image_height") or frame_height
+
+    normalized_fruits: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw_fruits):
+        if not isinstance(item, dict):
+            continue
+        box = item.get("box")
+        if not isinstance(box, list) or len(box) != 4:
+            continue
+        x1, y1, x2, y2 = (float(v) for v in box)
+        cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+        inside = item.get("inside_pallet")
+        if not isinstance(inside, bool):
+            inside = _point_inside_polygon(cx, cy, pallet_polygon) if pallet_polygon else True
+        normalized_fruits.append({
+            **item,
+            "fruit_id": int(item.get("fruit_id", item.get("instance_id", idx + 1))),
+            "box": [round(x1, 2), round(y1, 2), round(x2, 2), round(y2, 2)],
+            "inside_pallet": inside,
+        })
+
+    return normalized_fruits, pallet_polygon, int(image_width), int(image_height)
+
+
+def merge_fruit_quality_with_counting(
+    quality_result: dict[str, Any],
+    counting_result: dict[str, Any],
+    *,
+    filter_outside_roi: bool = False,
+) -> dict[str, Any]:
+    """Attach one ROI quality verdict to every fruit from a counting result.
+
+    The quality model already ran once on the shared frame, so this function
+    only distributes that region score across the detected fruits. It never
+    loads or calls a model.
+    """
+
+    if not isinstance(quality_result, dict):
+        raise VideoInsightError("the fruit quality result is invalid")
+    if not isinstance(counting_result, dict):
+        raise VideoInsightError("the counting result is invalid")
+
+    frame_width = int(quality_result.get("image_width") or 1)
+    frame_height = int(quality_result.get("image_height") or 1)
+    fruits, pallet_polygon, image_width, image_height = _counting_context(
+        counting_result,
+        frame_width=frame_width,
+        frame_height=frame_height,
+    )
+    total_counted = len(fruits)
+    selected_fruits = (
+        [fruit for fruit in fruits if fruit["inside_pallet"]]
+        if filter_outside_roi
+        else fruits
+    )
+    merged = dict(quality_result)
+    merged.update({
+        "pallet_polygon": pallet_polygon or quality_result.get("pallet_polygon") or [],
+        "image_width": image_width,
+        "image_height": image_height,
+        "counted_fruits_total": total_counted,
+        "filter_outside_roi": filter_outside_roi,
+        "counting_job_id": counting_result.get("job_id"),
+        "quality_mode": "estimated",
+    })
+
+    if not selected_fruits:
+        merged.update({
+            "has_fruit": False,
+            "label": "نامشخص",
+            "grade": None,
+            "freshness_score": 0,
+            "distribution": {"fresh": 0, "middle": 0, "rotten": 0},
+            "fruit_count_estimate": 0,
+            "evaluated_fruits_count": 0,
+            "summary_fa": "هیچ میوه‌ای در ناحیه انتخاب‌شده برای ارزیابی کیفیت یافت نشد.",
+            "per_fruit_quality": [],
+        })
+        return merged
+
+    region_score = int(quality_result.get("freshness_score") or 0)
+    distribution = quality_result.get("distribution")
+    per_fruit_records = build_estimated_per_fruit_scores(
+        region_score,
+        selected_fruits,
+        distribution=distribution if isinstance(distribution, dict) else None,
+    )
+    scores = [int(item["freshness_score"]) for item in per_fruit_records]
+    merged.update({
+        "fruit_count_estimate": len(per_fruit_records),
+        "evaluated_fruits_count": len(per_fruit_records),
+        "freshness_score_mean": round(sum(scores) / len(scores), 2) if scores else float(region_score),
+        "per_fruit_quality": per_fruit_records,
+    })
+    return merged
+
+
 def extract_image_frame(image_path: str | Path) -> np.ndarray:
     """Decode one still image as RGB for Qwen."""
 
@@ -612,10 +737,11 @@ class VideoInsightService:
         frames: list[np.ndarray],
         *,
         counting_result: dict[str, Any] | None = None,
+        roi_polygon: list[list[float]] | None = None,
         filter_outside_roi: bool = False,
         evaluate_per_fruit: bool = True,
     ) -> dict[str, object]:
-        """Score visible fruit freshness, optionally merging per-fruit crop quality with counting JSON."""
+        """Score visible fruit freshness, optionally on a user-selected ROI."""
 
         if not frames:
             raise VideoInsightError("at least one frame is required")
@@ -626,6 +752,12 @@ class VideoInsightService:
                 counting_result=counting_result,
                 filter_outside_roi=filter_outside_roi,
                 evaluate_per_fruit=evaluate_per_fruit,
+            )
+
+        if roi_polygon:
+            return self._interpret_fruit_quality_with_roi(
+                frames,
+                roi_polygon=roi_polygon,
             )
 
         model, processor, torch = self._load()
@@ -647,6 +779,66 @@ class VideoInsightService:
             **parsed,
             "grade": _grade_for_score(score, has_fruit),
             "quality_mode": "estimated",
+            "frame_count": len(frames),
+            "inference_seconds": round(inference_seconds, 3),
+        }
+
+    def _interpret_fruit_quality_with_roi(
+        self,
+        frames: list[np.ndarray],
+        *,
+        roi_polygon: list[list[float]],
+    ) -> dict[str, object]:
+        """Run Qwen once on the user-selected crop, without a counting result."""
+
+        if not roi_polygon or len(roi_polygon) < 3:
+            raise VideoInsightError("at least three ROI points are required")
+
+        image_height, image_width = frames[0].shape[:2]
+        cropped_frames: list[np.ndarray] = []
+        roi_crop_box = [0, 0, image_width, image_height]
+        for raw_frame in frames:
+            frame_rgb = raw_frame
+            if (frame_rgb.shape[1], frame_rgb.shape[0]) != (image_width, image_height):
+                frame_rgb = cv2.resize(
+                    frame_rgb,
+                    (image_width, image_height),
+                    interpolation=cv2.INTER_AREA,
+                )
+            cropped_frame, roi_crop_box = _crop_pallet_region_rgb(frame_rgb, roi_polygon)
+            cropped_frames.append(cropped_frame)
+
+        roi_crop_thumbnail = _encode_rgb_thumbnail(cropped_frames[0])
+        model, processor, torch = self._load()
+        with self._inference_lock, torch.inference_mode():
+            content = [{"type": "image", "image": crop} for crop in cropped_frames]
+            content.append({"type": "text", "text": FRUIT_QUALITY_PROMPT})
+            raw_output, inference_seconds = self._generate(
+                model,
+                processor,
+                torch,
+                [{"role": "user", "content": content}],
+                images=cropped_frames,
+                max_new_tokens=220,
+            )
+
+        parsed = _parse_fruit_quality(raw_output)
+        score = int(parsed["freshness_score"])
+        has_fruit = bool(parsed["has_fruit"])
+        return {
+            **parsed,
+            "grade": _grade_for_score(score, has_fruit),
+            "quality_mode": "estimated",
+            "filter_outside_roi": False,
+            "pallet_polygon": roi_polygon,
+            "roi_crop_box": roi_crop_box,
+            "roi_crop_thumbnail": roi_crop_thumbnail,
+            "image_width": int(image_width),
+            "image_height": int(image_height),
+            "counted_fruits_total": None,
+            "evaluated_fruits_count": 0,
+            "counting_job_id": None,
+            "per_fruit_quality": [],
             "frame_count": len(frames),
             "inference_seconds": round(inference_seconds, 3),
         }
