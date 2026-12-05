@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import json
+import math
 from pathlib import Path
 import re
 import shutil
@@ -173,9 +174,46 @@ class StreamFruitQualityRequest(StreamVideoInsightRequest):
     model_config = ConfigDict(extra="ignore")
 
     counting_result: dict[str, object] | None = None
+    roi_polygon: list[list[float]] | None = Field(default=None, min_length=3)
     filter_outside_roi: bool = False
     evaluate_per_fruit: bool = True
     release_gpu_after: bool = False
+
+
+class FruitQualityMergeRequest(BaseModel):
+    """Attach an already-computed ROI verdict to a counting result."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    quality: dict[str, object]
+    counting_result: dict[str, object]
+    filter_outside_roi: bool = False
+
+
+def _parse_roi_polygon(raw: str | None) -> list[list[float]] | None:
+    """Validate an optional ROI polygon sent as a multipart JSON string."""
+
+    if not raw or not raw.strip():
+        return None
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise HTTPException(status_code=422, detail=f"invalid roi_polygon JSON: {exc}") from exc
+    if not isinstance(payload, list) or len(payload) < 3:
+        raise HTTPException(status_code=422, detail="roi_polygon must contain at least three points")
+    points: list[list[float]] = []
+    for item in payload:
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            raise HTTPException(status_code=422, detail="each roi_polygon point must be [x, y]")
+        try:
+            x, y = float(item[0]), float(item[1])
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail="roi_polygon points must be numeric") from exc
+        if not (math.isfinite(x) and math.isfinite(y)):
+            raise HTTPException(status_code=422, detail="roi_polygon points must be finite")
+        points.append([x, y])
+    return points
+
 
 @app.get("/health")
 def health() -> dict[str, object]:
@@ -421,11 +459,12 @@ async def interpret_fruit_quality(
     media: Annotated[UploadFile, File(...)],
     num_frames: Annotated[int, Form(ge=1, le=16)] = 8,
     counting_result: Annotated[str | None, Form()] = None,
+    roi_polygon: Annotated[str | None, Form()] = None,
     filter_outside_roi: Annotated[bool, Form()] = False,
     evaluate_per_fruit: Annotated[bool, Form()] = True,
     release_gpu_after: Annotated[bool, Form()] = False,
 ) -> dict[str, object]:
-    """Score visible fruit freshness in one image or a sampled video, optionally merged with counting JSON."""
+    """Score visible fruit freshness in one image or a sampled video, optionally on a selected ROI."""
 
     suffix = Path(media.filename or "").suffix.lower()
     if suffix not in ALLOWED_IMAGE_SUFFIXES | ALLOWED_VIDEO_SUFFIXES:
@@ -439,6 +478,7 @@ async def interpret_fruit_quality(
             parsed_counting = candidate
         except (ValueError, json.JSONDecodeError) as exc:
             raise HTTPException(status_code=422, detail=f"invalid counting_result JSON: {exc}") from exc
+    parsed_roi = _parse_roi_polygon(roi_polygon)
     JOBS_ROOT.mkdir(parents=True, exist_ok=True)
     try:
         with tempfile.TemporaryDirectory(dir=JOBS_ROOT) as scratch_dir:
@@ -458,6 +498,7 @@ async def interpret_fruit_quality(
                 video_insight_service.interpret_fruit_quality,
                 frames,
                 counting_result=parsed_counting,
+                roi_polygon=parsed_roi,
                 filter_outside_roi=filter_outside_roi,
                 evaluate_per_fruit=evaluate_per_fruit,
             )
@@ -489,6 +530,7 @@ async def interpret_live_fruit_quality(
             video_insight_service.interpret_fruit_quality,
             frames,
             counting_result=request.counting_result,
+            roi_polygon=request.roi_polygon,
             filter_outside_roi=request.filter_outside_roi,
             evaluate_per_fruit=request.evaluate_per_fruit,
         )
@@ -497,6 +539,23 @@ async def interpret_live_fruit_quality(
     except VideoInsightError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     return {"data": result}
+
+
+@app.post("/api/v1/fruit-quality/merge")
+def merge_live_fruit_quality(request: FruitQualityMergeRequest) -> dict[str, object]:
+    """Merge an ROI quality verdict with a counting result without another GPU pass."""
+
+    from app.insights.service import merge_fruit_quality_with_counting
+
+    try:
+        merged = merge_fruit_quality_with_counting(
+            request.quality,
+            request.counting_result,
+            filter_outside_roi=request.filter_outside_roi,
+        )
+    except VideoInsightError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {"data": merged}
 
 
 @app.post("/api/v1/gpu/release")
