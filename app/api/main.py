@@ -32,6 +32,7 @@ from app.api.presets import APPLICATIONS, get_application
 from app.core.config import DEFAULT_CAMERA_CONFIG_PATH, PROJECT_ROOT
 from app.geometry.config import load_camera_config
 from app.fleet.supervisor import fleet_supervisor
+from app.scheduler import scheduler_metrics, scheduler_runtime
 from app.management.api import rollup_worker, router as management_router
 from app.management.repository import analytics_repository
 from app.insights import VideoInsightError, VideoInsightService
@@ -86,6 +87,10 @@ async def start_analytics_store() -> None:
     analytics_repository.open()
     app.state.analytics_rollup_task = asyncio.create_task(rollup_worker())
     app.state.fleet_task = asyncio.create_task(asyncio.to_thread(fleet_supervisor.start))
+    # S3: the central scheduler is opt-in. Unset/false keeps the legacy path.
+    app.state.scheduler_task = asyncio.create_task(
+        asyncio.to_thread(scheduler_runtime.start)
+    )
     if os.environ.get("VIDEO_INSIGHT_PRELOAD", "false").strip().lower() in {
         "1", "true", "yes", "on"
     }:
@@ -95,6 +100,7 @@ async def start_analytics_store() -> None:
 @app.on_event("shutdown")
 async def stop_analytics_store() -> None:
     fleet_supervisor.stop()
+    scheduler_runtime.stop()
     task = getattr(app.state, "analytics_rollup_task", None)
     if task is not None:
         task.cancel()
@@ -234,13 +240,24 @@ def health() -> dict[str, object]:
 
 @app.get("/metrics", response_class=PlainTextResponse)
 def queue_metrics_endpoint() -> str:
-    """Prometheus text exposition for bounded queues.
+    """Prometheus text exposition for bounded queues and the S3 scheduler.
 
     Queues register themselves when a dispatcher starts; with no dispatcher the
     payload carries HELP/TYPE only. No high-cardinality camera labels.
     """
 
-    return queue_metrics.render_prometheus()
+    return (
+        queue_metrics.render_prometheus()
+        + "\n"
+        + scheduler_metrics.render_prometheus()
+    )
+
+
+@app.get("/api/v1/scheduler/status")
+def scheduler_status() -> dict[str, object]:
+    """Scheduler view. ``enabled: false`` means the legacy path still runs."""
+
+    return {"data": scheduler_runtime.status()}
 
 
 @app.get("/api/v1/fleet/status")
