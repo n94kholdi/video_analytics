@@ -1,0 +1,11 @@
+{
+  "artifact_id": "art-0001",
+  "uri": "s3://tarebar-evidence/camera-001/2026/12/07/frame-42.jpg",
+  "media_type": "image/jpeg",
+  "bytes": 184320,
+  "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "retention_class": "human_event",
+  "created_at_utc": "2026-12-07T10:00:01Z",
+  "width": 1280,
+  "height": 720
+}

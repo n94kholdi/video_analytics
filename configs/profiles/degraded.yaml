@@ -1,0 +1,76 @@
+# Degraded profile: heavy work is off. Light detection and trigger stay alive.
+# This is the only heavy profile S0 accepted on the measured class.
+name: degraded
+description: Degraded fallback. Light stays on; periodic incident, SAM and fruit off; trigger stays.
+
+gpu_map:
+  light: [0]
+  sam: [0]
+  vlm_incident: [0]
+  vlm_fruit: [0]
+
+light_fps: 0.5
+max_cameras: 120
+
+batch_size:
+  light: 8
+  sam_fruit: 1
+  vlm_incident: 1
+  vlm_fruit: 1
+
+max_concurrency:
+  light: 2
+  sam_fruit: 1
+  vlm_incident: 1
+  vlm_fruit: 1
+
+queues:
+  q.rt.light:
+    priority: 0
+    max_depth: 4
+    ttl_ms: 500
+    drop_policy: oldest
+    retry: 0
+  q.vlm.incident:
+    priority: 10
+    max_depth: 16
+    ttl_ms: 60000
+    drop_policy: expired
+    retry: 1
+  q.postprocess:
+    priority: 20
+    max_depth: 64
+    ttl_ms: 300000
+    drop_policy: dlq
+    retry: 3
+  q.sam.fruit:
+    priority: 30
+    max_depth: 8
+    ttl_ms: 600000
+    drop_policy: oldest
+    retry: 1
+  q.vlm.fruit:
+    priority: 50
+    max_depth: 8
+    ttl_ms: 900000
+    drop_policy: oldest
+    retry: 1
+
+pipelines:
+  light: true
+  incident_periodic: false
+  incident_trigger: true
+  sam_fruit: false
+  vlm_fruit: false
+
+artifact_policy:
+  store_fruit_processed: false
+  store_human_events: true
+  store_skipped_frames: false
+  evidence_window_seconds: 5
+
+retention:
+  fruit_days: 30
+  human_event_days: 30
+  event_db_days: 180
+  evidence_hours: 24

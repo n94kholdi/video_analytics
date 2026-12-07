@@ -1,0 +1,77 @@
+# Target-class profile: 2x RTX PRO 6000D 84GB.
+# Capacity is projected until S0 runs on the target server. No number here is a
+# measured guarantee.
+name: 2x84gb
+description: Two 84GB GPUs. Light on GPU0; SAM and VLM on GPU1. Target-class profile.
+
+gpu_map:
+  light: [0]
+  sam: [1]
+  vlm_incident: [1]
+  vlm_fruit: [1]
+
+light_fps: 1.0
+max_cameras: 400
+
+batch_size:
+  light: 16
+  sam_fruit: 8
+  vlm_incident: 1
+  vlm_fruit: 1
+
+max_concurrency:
+  light: 4
+  sam_fruit: 1
+  vlm_incident: 2
+  vlm_fruit: 1
+
+queues:
+  q.rt.light:
+    priority: 0
+    max_depth: 8
+    ttl_ms: 500
+    drop_policy: oldest
+    retry: 0
+  q.vlm.incident:
+    priority: 10
+    max_depth: 64
+    ttl_ms: 60000
+    drop_policy: expired
+    retry: 1
+  q.postprocess:
+    priority: 20
+    max_depth: 256
+    ttl_ms: 300000
+    drop_policy: dlq
+    retry: 3
+  q.sam.fruit:
+    priority: 30
+    max_depth: 32
+    ttl_ms: 600000
+    drop_policy: oldest
+    retry: 1
+  q.vlm.fruit:
+    priority: 50
+    max_depth: 32
+    ttl_ms: 900000
+    drop_policy: oldest
+    retry: 1
+
+pipelines:
+  light: true
+  incident_periodic: true
+  incident_trigger: true
+  sam_fruit: true
+  vlm_fruit: true
+
+artifact_policy:
+  store_fruit_processed: true
+  store_human_events: true
+  store_skipped_frames: false
+  evidence_window_seconds: 15
+
+retention:
+  fruit_days: 30
+  human_event_days: 30
+  event_db_days: 180
+  evidence_hours: 72

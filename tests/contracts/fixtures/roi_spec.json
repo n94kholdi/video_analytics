@@ -1,0 +1,15 @@
+{
+  "roi_id": "roi:pallet:camera-001",
+  "camera_id": "camera-001",
+  "kind": "pallet",
+  "coordinate_space": "normalized_frame",
+  "points": [
+    { "x": 0.12, "y": 0.34 },
+    { "x": 0.68, "y": 0.32 },
+    { "x": 0.71, "y": 0.83 },
+    { "x": 0.15, "y": 0.85 }
+  ],
+  "exclusion_polygons": [],
+  "geometry_version": 2,
+  "source": "fruit_profile"
+}

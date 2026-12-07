@@ -1,0 +1,58 @@
+{
+  "meta": {
+    "schema_version": "1.0",
+    "message_id": "33333333-3333-4333-8333-333333333333",
+    "trace_id": "trace-abc-002",
+    "camera_id": "camera-001",
+    "site_id": "site-01",
+    "captured_at_utc": "2026-12-07T10:00:05Z",
+    "monotonic_ts": 12350.678,
+    "ttl_ms": 60000,
+    "priority": 10,
+    "roi_id": "roi:queue:camera-001"
+  },
+  "task": "vlm_incident",
+  "roi": {
+    "roi_id": "roi:queue:camera-001",
+    "camera_id": "camera-001",
+    "kind": "queue",
+    "coordinate_space": "normalized_frame",
+    "points": [
+      { "x": 0.2, "y": 0.4 },
+      { "x": 0.8, "y": 0.4 },
+      { "x": 0.8, "y": 0.9 },
+      { "x": 0.2, "y": 0.9 }
+    ],
+    "exclusion_polygons": [],
+    "geometry_version": 1,
+    "source": "camera_region"
+  },
+  "model": {
+    "model_id": "Qwen/Qwen2.5-VL-3B-Instruct",
+    "model_version": "2025-01-01",
+    "task": "vlm_incident",
+    "runtime": "transformers",
+    "precision": "bf16",
+    "gpu_ids": [1],
+    "resident": true
+  },
+  "request_message_id": "22222222-2222-4222-8222-222222222222",
+  "status": "ok",
+  "detections": [
+    {
+      "frame_index": 42,
+      "xyxy": [120.0, 80.0, 260.0, 400.0],
+      "confidence": 0.87,
+      "class_id": 0,
+      "class_name": "person"
+    }
+  ],
+  "measurements": [
+    { "key": "people_count", "value": 12.0, "unit": "count" },
+    { "key": "queue_length", "value": 4.0, "unit": "count" }
+  ],
+  "mask_refs": [],
+  "latency_ms": 1200.5,
+  "error_code": null,
+  "error_detail": null
+}

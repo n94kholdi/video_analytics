@@ -1,0 +1,10 @@
+{
+  "model_id": "Qwen/Qwen2.5-VL-3B-Instruct",
+  "model_version": "2025-01-01",
+  "task": "vlm_incident",
+  "runtime": "transformers",
+  "precision": "bf16",
+  "gpu_ids": [1],
+  "resident": true,
+  "input_shape": [8, 3, 384, 384]
+}

@@ -1,0 +1,36 @@
+{
+  "meta": {
+    "schema_version": "1.0",
+    "message_id": "44444444-4444-4444-8444-444444444444",
+    "trace_id": "trace-abc-003",
+    "camera_id": "camera-001",
+    "site_id": "site-01",
+    "captured_at_utc": "2026-12-07T10:01:00Z",
+    "monotonic_ts": 12405.678,
+    "ttl_ms": 60000,
+    "priority": 10,
+    "roi_id": "roi:queue:camera-001"
+  },
+  "event_type": "crowding",
+  "rule_id": "rule.crowding.v1",
+  "rule_version": "1",
+  "dedup_key": "camera-001:rule.crowding.v1:roi:queue:camera-001",
+  "cooldown_sec": 60,
+  "measurements": [
+    { "key": "people_count", "value": 12.0, "unit": "count" }
+  ],
+  "evidence": [
+    {
+      "artifact_id": "art-0001",
+      "uri": "s3://tarebar-evidence/camera-001/2026/12/07/frame-42.jpg",
+      "media_type": "image/jpeg",
+      "bytes": 184320,
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "retention_class": "human_event",
+      "created_at_utc": "2026-12-07T10:00:01Z",
+      "width": 1280,
+      "height": 720
+    }
+  ],
+  "model": null
+}

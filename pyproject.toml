@@ -13,6 +13,7 @@ dependencies = [
     "onnxruntime>=1.17,<2",
     "opencv-python-headless>=4.8,<5",
     "PyYAML>=6,<7",
+    "pydantic>=2,<3",
     "trackers>=2.5,<2.6",
 ]
 
