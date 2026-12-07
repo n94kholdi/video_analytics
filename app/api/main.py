@@ -17,7 +17,7 @@ from uuid import uuid4
 import cv2
 from fastapi import FastAPI, File, Form, Header, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.api.frames import (
@@ -35,6 +35,7 @@ from app.fleet.supervisor import fleet_supervisor
 from app.management.api import rollup_worker, router as management_router
 from app.management.repository import analytics_repository
 from app.insights import VideoInsightError, VideoInsightService
+from app.queue import queue_metrics
 from app.tracking.factory import available_tracker_types, public_tracker_catalog
 
 
@@ -229,6 +230,17 @@ def health() -> dict[str, object]:
             "running": fleet["running"],
         },
     }
+
+
+@app.get("/metrics", response_class=PlainTextResponse)
+def queue_metrics_endpoint() -> str:
+    """Prometheus text exposition for bounded queues.
+
+    Queues register themselves when a dispatcher starts; with no dispatcher the
+    payload carries HELP/TYPE only. No high-cardinality camera labels.
+    """
+
+    return queue_metrics.render_prometheus()
 
 
 @app.get("/api/v1/fleet/status")
