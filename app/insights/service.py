@@ -583,7 +583,22 @@ def extract_stream_frames(
     num_frames: int = 8,
     sample_interval_seconds: float = 0.75,
 ) -> list[np.ndarray]:
-    """Sample consecutive RGB frames from a live RTSP stream."""
+    """Sample consecutive RGB frames from the shared ingest ring.
+
+    With the ingest flag on, no RTSP session is opened here: the gateway owns
+    the stream and this function only reads frame references. With the flag off
+    the previous per-request RTSP path is unchanged (rollback).
+    """
+
+    from app.ingest.source import ingest_enabled, sample_frames
+
+    if ingest_enabled():
+        sampled = sample_frames(
+            stream_url, count=num_frames, interval_seconds=sample_interval_seconds
+        )
+        if not sampled:
+            raise VideoInsightError("could not capture frames from camera stream")
+        return [cv2.cvtColor(frame, cv2.COLOR_BGR2RGB) for _, frame in sampled]
 
     capture = cv2.VideoCapture(stream_url)
     try:

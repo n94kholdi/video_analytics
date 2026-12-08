@@ -37,7 +37,11 @@ class FleetSupervisor:
         self._detector = detector
         self._worker_factory = worker_factory or (
             lambda camera, fleet_settings, person_detector, lock: CameraWorker(
-                camera, fleet_settings, person_detector, lock
+                camera,
+                fleet_settings,
+                person_detector,
+                lock,
+                capture_factory=self._capture_factory(fleet_settings),
             )
         )
         self._detector_lock = Lock()
@@ -47,6 +51,14 @@ class FleetSupervisor:
         self._thread: Thread | None = None
         self.last_refresh: float | None = None
         self.last_error: str | None = None
+
+    @staticmethod
+    def _capture_factory(fleet_settings: FleetSettings) -> Callable[[str], object]:
+        """Gateway ring when S7 is on; the legacy RTSP open otherwise."""
+
+        from app.ingest.source import fleet_capture_factory
+
+        return fleet_capture_factory(fleet_settings=fleet_settings)  # type: ignore[return-value]
 
     def start(self) -> None:
         if not self.settings.enabled:

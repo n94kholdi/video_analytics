@@ -79,6 +79,49 @@ def _multipart_jpeg(image: bytes) -> bytes:
     )
 
 
+def _gateway_preview(
+    stream_url: str,
+    *,
+    fps: float,
+    jpeg_quality: int,
+    timeout_seconds: float,
+) -> Iterator[bytes] | None:
+    """Preview from the ingest ring. None means the feature flag is off."""
+
+    from app.ingest.source import active_tap, fetch_frame, ingest_enabled
+
+    if not ingest_enabled():
+        return None
+    if active_tap() is None:
+        raise FrameCaptureError("ingest gateway is enabled but not reachable")
+    deadline = time.monotonic() + timeout_seconds
+    while fetch_frame(stream_url) is None:
+        if time.monotonic() >= deadline:
+            raise FrameCaptureError(
+                "timed out waiting for a gateway frame", status_code=504
+            )
+        time.sleep(0.05)
+    return _iter_gateway_jpeg(stream_url, fps, jpeg_quality)
+
+
+def _iter_gateway_jpeg(stream_url: str, fps: float, jpeg_quality: int) -> Iterator[bytes]:
+    from app.ingest.source import fetch_frame
+
+    interval = 1.0 / max(1.0, fps)
+    while True:
+        started = time.monotonic()
+        current = fetch_frame(stream_url)
+        if current is None:
+            time.sleep(interval)
+            continue
+        _, frame = current
+        payload, _, _ = encode_jpeg(frame, quality=jpeg_quality, max_width=PREVIEW_WIDTH)
+        yield _multipart_jpeg(payload)
+        remaining = interval - (time.monotonic() - started)
+        if remaining > 0:
+            time.sleep(remaining)
+
+
 def iter_mjpeg_preview(
     stream_url: str,
     *,
@@ -86,7 +129,17 @@ def iter_mjpeg_preview(
     jpeg_quality: int = PREVIEW_JPEG_QUALITY,
     timeout_seconds: float = STREAM_OPEN_TIMEOUT_SECONDS,
 ) -> Iterator[bytes]:
-    """Yield an MJPEG live view from the same RTSP source used by analytics jobs."""
+    """Yield an MJPEG live view from the shared ingest ring or the RTSP source."""
+
+    gateway_stream = _gateway_preview(
+        stream_url,
+        fps=fps,
+        jpeg_quality=jpeg_quality,
+        timeout_seconds=timeout_seconds,
+    )
+    if gateway_stream is not None:
+        yield from gateway_stream
+        return
 
     capture = _open_capture(stream_url, timeout_seconds=timeout_seconds)
     interval = 1.0 / max(1.0, fps)
@@ -138,7 +191,27 @@ def grab_stream_frame(
     timeout_seconds: float = STREAM_OPEN_TIMEOUT_SECONDS,
     warmup_reads: int = STREAM_WARMUP_READS,
 ) -> np.ndarray:
-    """Read one usable frame from RTSP using the same OpenCV path as live jobs."""
+    """Read one usable frame without opening a second RTSP session.
+
+    With the ingest flag on, the frame comes from the gateway ring and this
+    function never constructs a ``cv2.VideoCapture``. With the flag off the
+    previous per-request RTSP path is unchanged (rollback).
+    """
+
+    from app.ingest.source import fetch_frame, ingest_enabled
+
+    if ingest_enabled():
+        deadline = time.monotonic() + timeout_seconds
+        while True:
+            current = fetch_frame(stream_url)
+            if current is not None:
+                return current[1]
+            if time.monotonic() >= deadline:
+                raise FrameCaptureError(
+                    "timed out waiting for a camera frame",
+                    status_code=504,
+                )
+            time.sleep(0.05)
 
     def _read() -> np.ndarray:
         capture = cv2.VideoCapture(stream_url)
