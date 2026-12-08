@@ -16,6 +16,14 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _previews_enabled() -> bool:
+    """S9: previews are the last ladder step, never before light detection."""
+
+    from app.degradation.runtime import controller as degradation_controller
+
+    return degradation_controller().previews_enabled()
+
+
 class JobCancelled(RuntimeError):
     """Raised at a frame boundary when dashboard cancellation is requested."""
 
@@ -72,7 +80,11 @@ class LiveReporter:
         self.check_cancelled()
         now = monotonic()
         preview_reference = None
-        if frame is not None and (force or now - self._last_preview >= self.preview_interval):
+        if (
+            frame is not None
+            and _previews_enabled()
+            and (force or now - self._last_preview >= self.preview_interval)
+        ):
             preview_reference = self._write_preview(frame)
             self._preview_reference = preview_reference
             self._last_preview = now

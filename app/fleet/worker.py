@@ -67,6 +67,20 @@ class CameraWorker:
     def signature(self) -> str:
         return self.camera.signature
 
+    @property
+    def interval_seconds(self) -> float:
+        """Effective sampling interval.
+
+        S9: the degradation ladder scales light FPS at runtime. The base value
+        stays in ``FleetSettings``; no restart is needed to change it.
+        """
+
+        from app.degradation.runtime import controller as degradation_controller
+
+        return degradation_controller().effective_interval_seconds(
+            self.settings.interval_seconds
+        )
+
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
             return
@@ -127,7 +141,7 @@ class CameraWorker:
                         )
                         self._stop.wait(self.settings.reconnect_seconds)
                         continue
-                remaining = self.settings.interval_seconds - (monotonic() - self._last_processed)
+                remaining = self.interval_seconds - (monotonic() - self._last_processed)
                 if remaining > 0:
                     capture.grab()
                     self._stop.wait(min(0.05, remaining))

@@ -38,6 +38,8 @@ from app.management.repository import analytics_repository
 from app.insights import VideoInsightError
 from app.observability.api import create_observability_router
 from app.observability.runtime import runtime as observability_runtime
+from app.degradation.api import create_degradation_router
+from app.degradation.runtime import controller as degradation_controller
 from app.management.publisher import PUBLISHER_METRICS
 from app.inference import (
     InferenceError,
@@ -95,6 +97,7 @@ app.include_router(
         fleet_provider=lambda: fleet_supervisor.status()
     )
 )
+app.include_router(create_degradation_router())
 
 
 def _infer(task: str, op: str, payload: dict[str, object], *, deadline_ms: int | None = None) -> dict[str, object]:
@@ -337,16 +340,26 @@ def queue_metrics_endpoint() -> str:
     and GPU index.
     """
 
+    runtime = observability_runtime()
+    body = runtime.stage_metrics(
+        queue_snapshots=queue_metrics.snapshots(),
+        scheduler_metrics=scheduler_metrics,
+        inference_metrics=inference_backend,
+        fleet_snapshot=fleet_supervisor.status(),
+        publisher_snapshot=PUBLISHER_METRICS.snapshot(),
+    )
+    # S9: the scrape is also the ladder's sampling point. One observation per
+    # scrape keeps the actuator deterministic and adds no polling thread.
+    degradation = degradation_controller()
+    degradation.observe(
+        runtime.last_slo_values(), queue_snapshots=queue_metrics.snapshots()
+    )
     return (
         queue_metrics.render_prometheus()
         + "\n"
-        + observability_runtime().stage_metrics(
-            queue_snapshots=queue_metrics.snapshots(),
-            scheduler_metrics=scheduler_metrics,
-            inference_metrics=inference_backend,
-            fleet_snapshot=fleet_supervisor.status(),
-            publisher_snapshot=PUBLISHER_METRICS.snapshot(),
-        )
+        + body
+        + "\n"
+        + degradation.render_prometheus()
     )
 
 
