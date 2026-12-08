@@ -13,7 +13,7 @@ import logging
 import os
 from pathlib import Path
 import threading
-from time import monotonic
+from time import monotonic, time as wall_clock
 from typing import Mapping, Sequence
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -21,6 +21,132 @@ from urllib.request import Request, urlopen
 logger = logging.getLogger(__name__)
 
 from app.core.models import Event
+
+
+class PublisherMetrics:
+    """Persistence metrics for the analytics outbox (S8).
+
+    One series per camera: bounded by the configured camera count. Gauges are
+    refreshed by the publisher thread, so a stuck or slow ingest endpoint is
+    visible without reading logs.
+    """
+
+    _COUNTERS = (
+        "outbox_written_total",
+        "outbox_write_errors_total",
+        "outbox_evicted_total",
+        "ingest_sent_total",
+        "ingest_retry_total",
+        "ingest_drop_invalid_total",
+        "ingest_unavailable_total",
+    )
+    _GAUGES = ("outbox_files", "outbox_oldest_age_seconds")
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._counters: dict[str, dict[str, int]] = {}
+        self._gauges: dict[str, dict[str, float]] = {}
+
+    def _counter(self, camera_id: str, name: str, amount: int = 1) -> None:
+        with self._lock:
+            series = self._counters.setdefault(camera_id, {key: 0 for key in self._COUNTERS})
+            series[name] = series.get(name, 0) + amount
+
+    def _gauge(self, camera_id: str, name: str, value: float) -> None:
+        with self._lock:
+            self._gauges.setdefault(camera_id, {})[name] = float(value)
+
+    def written(self, camera_id: str, amount: int = 1) -> None:
+        self._counter(camera_id, "outbox_written_total", amount)
+
+    def write_error(self, camera_id: str) -> None:
+        self._counter(camera_id, "outbox_write_errors_total")
+
+    def evicted(self, camera_id: str, amount: int) -> None:
+        self._counter(camera_id, "outbox_evicted_total", amount)
+
+    def sent(self, camera_id: str) -> None:
+        self._counter(camera_id, "ingest_sent_total")
+
+    def retried(self, camera_id: str) -> None:
+        self._counter(camera_id, "ingest_retry_total")
+
+    def dropped_invalid(self, camera_id: str) -> None:
+        self._counter(camera_id, "ingest_drop_invalid_total")
+
+    def unavailable(self, camera_id: str) -> None:
+        self._counter(camera_id, "ingest_unavailable_total")
+
+    def set_outbox(self, camera_id: str, *, files: int, oldest_age_seconds: float) -> None:
+        self._gauge(camera_id, "outbox_files", files)
+        self._gauge(camera_id, "outbox_oldest_age_seconds", max(0.0, oldest_age_seconds))
+
+    def snapshot(self) -> dict[str, object]:
+        with self._lock:
+            cameras = set(self._counters) | set(self._gauges)
+            return {
+                "cameras": {
+                    camera_id: {
+                        "counters": dict(self._counters.get(camera_id, {})),
+                        "gauges": dict(self._gauges.get(camera_id, {})),
+                    }
+                    for camera_id in sorted(cameras)
+                },
+                "max_outbox_age_seconds": max(
+                    (
+                        gauges.get("outbox_oldest_age_seconds", 0.0)
+                        for gauges in self._gauges.values()
+                    ),
+                    default=0.0,
+                ),
+            }
+
+    def render_prometheus(self) -> str:
+        with self._lock:
+            cameras = sorted(set(self._counters) | set(self._gauges))
+            counters = {camera: dict(self._counters.get(camera, {})) for camera in cameras}
+            gauges = {camera: dict(self._gauges.get(camera, {})) for camera in cameras}
+        lines: list[str] = [
+            "# HELP video_persistence_outbox_written_total Outbox documents written.",
+            "# TYPE video_persistence_outbox_written_total counter",
+            "# HELP video_persistence_outbox_write_errors_total Outbox writes that failed.",
+            "# TYPE video_persistence_outbox_write_errors_total counter",
+            "# HELP video_persistence_outbox_evicted_total Outbox documents evicted by the cap.",
+            "# TYPE video_persistence_outbox_evicted_total counter",
+            "# HELP video_persistence_ingest_sent_total Outbox documents accepted by ingest.",
+            "# TYPE video_persistence_ingest_sent_total counter",
+            "# HELP video_persistence_ingest_retry_total Ingest attempts that will be retried.",
+            "# TYPE video_persistence_ingest_retry_total counter",
+            "# HELP video_persistence_ingest_unavailable_total Ingest attempts with no endpoint.",
+            "# TYPE video_persistence_ingest_unavailable_total counter",
+            "# HELP video_persistence_ingest_drop_total Outbox documents dropped, by reason.",
+            "# TYPE video_persistence_ingest_drop_total counter",
+            "# HELP video_persistence_outbox_files Pending outbox documents.",
+            "# TYPE video_persistence_outbox_files gauge",
+            "# HELP video_persistence_outbox_oldest_age_seconds Age of the oldest pending document.",
+            "# TYPE video_persistence_outbox_oldest_age_seconds gauge",
+        ]
+        for camera in cameras:
+            label = f'{{camera_id="{camera}"}}'
+            for name in self._COUNTERS:
+                if name == "ingest_drop_invalid_total":
+                    continue
+                lines.append(
+                    f"video_persistence_{name}{label} {counters[camera].get(name, 0)}"
+                )
+            lines.append(
+                f'video_persistence_ingest_drop_total{{camera_id="{camera}",reason="invalid"}} '
+                f'{counters[camera].get("ingest_drop_invalid_total", 0)}'
+            )
+            for name in self._GAUGES:
+                lines.append(
+                    f"video_persistence_{name}{label} {gauges[camera].get(name, 0.0)}"
+                )
+        return "\n".join(lines) + "\n"
+
+
+
+PUBLISHER_METRICS = PublisherMetrics()
 
 
 class MinutePublisher:
@@ -34,6 +160,7 @@ class MinutePublisher:
         self.critical_seconds = float(os.environ.get("ANALYTICS_QUEUE_CRITICAL_SECONDS", "600"))
         self.outbox = Path(os.environ.get("ANALYTICS_OUTBOX_DIR", "/tmp/video-analytics-outbox")) / camera_id
         self.max_outbox_files = max(60, int(os.environ.get("ANALYTICS_OUTBOX_MAX_FILES_PER_CAMERA", "1440")))
+        self.metrics = PUBLISHER_METRICS
         try:
             self.publish_interval = max(0.0, float(os.environ.get("ANALYTICS_PUBLISH_INTERVAL_SECONDS", "10")))
         except (TypeError, ValueError):
@@ -101,6 +228,7 @@ class MinutePublisher:
         if not self.enabled:
             return
         self._write_outbox()
+        self._refresh_outbox_gauges()
         self._stop.set()
         if self._worker is not None:
             self._worker.join(timeout=3)
@@ -199,11 +327,30 @@ class MinutePublisher:
         destination = self.outbox / f"{self._bucket.strftime('%Y%m%dT%H%M')}-{self.camera_id}.json"
         pending = sorted(self.outbox.glob("*.json"))
         if len(pending) >= self.max_outbox_files:
-            for expired in pending[:len(pending)-self.max_outbox_files+1]:
+            evicted = pending[:len(pending)-self.max_outbox_files+1]
+            for expired in evicted:
                 expired.unlink(missing_ok=True)
+            self.metrics.evicted(self.camera_id, len(evicted))
         temporary = destination.with_suffix(".tmp")
-        temporary.write_text(json.dumps({"observations": [observation]}, separators=(",", ":")), encoding="utf-8")
-        temporary.replace(destination)
+        try:
+            temporary.write_text(json.dumps({"observations": [observation]}, separators=(",", ":")), encoding="utf-8")
+            temporary.replace(destination)
+        except OSError as exc:
+            # A full disk must not stop the camera loop; the age gauge exposes it.
+            logger.warning("analytics outbox write failed for %s: %s", self.camera_id, exc)
+            self.metrics.write_error(self.camera_id)
+            return
+        self.metrics.written(self.camera_id)
+        self._refresh_outbox_gauges()
+
+    def _refresh_outbox_gauges(self) -> None:
+        try:
+            files = list(self.outbox.glob("*.json"))
+        except OSError:
+            return
+        oldest = max((wall_clock() - path.stat().st_mtime for path in files), default=0.0)
+        self.metrics.set_outbox(self.camera_id, files=len(files), oldest_age_seconds=oldest)
+
 
     def _reset(self) -> None:
         self._bucket = None
@@ -222,6 +369,7 @@ class MinutePublisher:
             for path in sorted(self.outbox.glob("*.json"))[:100]:
                 if self._send(path):
                     path.unlink(missing_ok=True)
+            self._refresh_outbox_gauges()
 
     def _send(self, path: Path) -> bool:
         try:
@@ -231,16 +379,22 @@ class MinutePublisher:
                 headers["X-Analytics-Key"] = self.key
             request = Request(str(self.url), data=payload, headers=headers, method="POST")
             with urlopen(request, timeout=5) as response:
-                return 200 <= response.status < 300
+                accepted = 200 <= response.status < 300
+                if accepted:
+                    self.metrics.sent(self.camera_id)
+                return accepted
         except HTTPError as exc:
             detail = exc.read()[:400]
             if exc.code in {400, 401, 404, 422}:
                 logger.warning("dropping invalid analytics outbox %s: %s %s", path.name, exc.code, detail)
+                self.metrics.dropped_invalid(self.camera_id)
                 return True
             logger.warning("analytics ingest retry %s: %s %s", path.name, exc.code, detail)
+            self.metrics.retried(self.camera_id)
             return False
         except (OSError, URLError, TimeoutError) as exc:
             logger.warning("analytics ingest unavailable for %s: %s", path.name, exc)
+            self.metrics.unavailable(self.camera_id)
             return False
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import random
 from threading import Event, Lock, Thread
 from time import time
 from typing import Callable
@@ -49,6 +50,8 @@ class FleetSupervisor:
         self._lock = Lock()
         self._stop = Event()
         self._thread: Thread | None = None
+        self._restart_at: dict[str, float] = {}
+        self._restart_count: dict[str, int] = {}
         self.last_refresh: float | None = None
         self.last_error: str | None = None
 
@@ -105,13 +108,34 @@ class FleetSupervisor:
                 self._workers.pop(camera_id).stop()
             for camera_id, camera in desired.items():
                 existing = self._workers.get(camera_id)
-                if existing is not None and existing.signature == camera.signature:
-                    continue
-                if existing is not None:
+                if existing is not None and existing.is_alive():
+                    if existing.signature == camera.signature:
+                        status = existing.status
+                        if status in {"running", "connected"}:
+                            # A camera that recovers clears its restart backoff.
+                            self._restart_count.pop(camera_id, None)
+                            self._restart_at.pop(camera_id, None)
+                        continue
                     existing.stop()
                     if existing.is_alive():
                         continue
+                if existing is not None and not existing.is_alive():
+                    # A dead worker is restarted on its own, with backoff, so a
+                    # broken camera can never restart the service or the fleet.
+                    if time() < self._restart_at.get(camera_id, 0.0):
+                        continue
+                    self._workers.pop(camera_id, None)
+                    existing.stop(timeout=1.0)
+                    attempt = self._restart_count.get(camera_id, 0) + 1
+                    self._restart_count[camera_id] = attempt
+                    base = min(
+                        self.settings.restart_backoff_max_seconds,
+                        self.settings.restart_backoff_seconds * (2 ** (attempt - 1)),
+                    )
+                    self._restart_at[camera_id] = time() + base * (0.5 + random.random())
                 if self._detector is None:
+                    continue
+                if camera_id in self._workers and self._workers[camera_id].is_alive():
                     continue
                 worker = self._worker_factory(camera, self.settings, self._detector, self._detector_lock)
                 self._workers[camera_id] = worker
@@ -120,7 +144,11 @@ class FleetSupervisor:
 
     def status(self) -> dict[str, object]:
         with self._lock:
-            workers = [worker.snapshot() for worker in self._workers.values()]
+            workers = []
+            for camera_id, worker in self._workers.items():
+                item = worker.snapshot()
+                item["restartCount"] = self._restart_count.get(camera_id, 0)
+                workers.append(item)
         running = sum(1 for item in workers if item["status"] in {"running", "connected", "starting"})
         return {
             "enabled": self.settings.enabled,
@@ -129,6 +157,9 @@ class FleetSupervisor:
             "maxCameras": self.settings.max_cameras,
             "cameras": len(workers),
             "running": running,
+            "circuitOpen": sum(
+                1 for item in workers if (item.get("circuit") or {}).get("state") == "open"
+            ),
             "lastRefresh": self.last_refresh,
             "lastError": self.last_error,
             "workers": workers,

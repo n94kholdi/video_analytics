@@ -29,6 +29,7 @@ from app.contracts.schemas import (
 )
 from app.core.models import Event
 from app.postprocess.admission import GlobalRateLimiter
+from app.observability.registry import global_registry
 from app.postprocess.cooldown import CooldownTracker
 from app.postprocess.evidence import (
     EvidenceProvider,
@@ -79,6 +80,21 @@ class TriggerOutcome:
 class TriggerMetrics:
     """Bounded-label counters for the trigger path."""
 
+    # Fixed mapping from an internal counter to a bounded ``kind`` label.
+    _MIRROR = {
+        "passes_total": "pass",
+        "fired_total": "fired",
+        "trigger_disabled_total": "trigger_disabled",
+        "suppressed_cooldown_total": "suppressed_cooldown",
+        "suppressed_cap_total": "suppressed_cap",
+        "suppressed_queue_dedupe_total": "suppressed_dedupe",
+        "dropped_expired_total": "dropped_expired",
+        "dropped_queue_full_total": "dropped_queue_full",
+        "invalid_dlq_total": "invalid_dlq",
+        "evidence_unavailable_total": "evidence_unavailable",
+        "periodic_due_total": "periodic_due",
+    }
+
     def __init__(self) -> None:
         self.counters: dict[str, int] = {
             "passes_total": 0,
@@ -96,6 +112,14 @@ class TriggerMetrics:
 
     def increment(self, name: str, amount: int = 1) -> None:
         self.counters[name] = self.counters.get(name, 0) + amount
+        kind = self._MIRROR.get(name)
+        if kind is not None:
+            global_registry().inc(
+                "video_trigger_events_total",
+                {"kind": kind},
+                amount,
+                help_text="Trigger path events by kind.",
+            )
 
     def snapshot(self) -> Mapping[str, int]:
         return dict(self.counters)

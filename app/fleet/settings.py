@@ -55,6 +55,11 @@ class FleetSettings:
     expected_samples_per_minute: int
     spatial_publish_seconds: float
     tracker_type: str
+    breaker_failure_threshold: int = 5
+    breaker_open_seconds: float = 30.0
+    breaker_jitter_ratio: float = 0.1
+    restart_backoff_seconds: float = 2.0
+    restart_backoff_max_seconds: float = 60.0
 
     @classmethod
     def from_environ(cls, environ: Mapping[str, str] | None = None) -> "FleetSettings":
@@ -91,4 +96,26 @@ class FleetSettings:
                 environment.get("VIDEO_ANALYTICS_SPATIAL_PUBLISH_SECONDS"), 30.0
             ),
             tracker_type=tracker_type,
+            breaker_failure_threshold=int(
+                _positive_int(environment.get("VIDEO_ANALYTICS_FLEET_BREAKER_FAILURES"), 5)
+            ),
+            breaker_open_seconds=_positive_float(
+                environment.get("VIDEO_ANALYTICS_FLEET_BREAKER_OPEN_SECONDS"), 30.0
+            ),
+            breaker_jitter_ratio=min(
+                0.5,
+                max(
+                    0.0,
+                    _positive_float(
+                        environment.get("VIDEO_ANALYTICS_FLEET_BREAKER_JITTER_RATIO"),
+                        0.1,
+                    ),
+                ),
+            ),
+            restart_backoff_seconds=_positive_float(
+                environment.get("VIDEO_ANALYTICS_FLEET_RESTART_BACKOFF_SECONDS"), 2.0
+            ),
+            restart_backoff_max_seconds=_positive_float(
+                environment.get("VIDEO_ANALYTICS_FLEET_RESTART_BACKOFF_MAX_SECONDS"), 60.0
+            ),
         )

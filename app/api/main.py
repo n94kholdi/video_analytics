@@ -36,6 +36,9 @@ from app.scheduler import scheduler_metrics, scheduler_runtime
 from app.management.api import rollup_worker, router as management_router
 from app.management.repository import analytics_repository
 from app.insights import VideoInsightError
+from app.observability.api import create_observability_router
+from app.observability.runtime import runtime as observability_runtime
+from app.management.publisher import PUBLISHER_METRICS
 from app.inference import (
     InferenceError,
     InferenceTimeout,
@@ -87,6 +90,11 @@ app.add_middleware(
     allow_headers=["*"],
 )
 app.include_router(management_router)
+app.include_router(
+    create_observability_router(
+        fleet_provider=lambda: fleet_supervisor.status()
+    )
+)
 
 
 def _infer(task: str, op: str, payload: dict[str, object], *, deadline_ms: int | None = None) -> dict[str, object]:
@@ -96,6 +104,7 @@ def _infer(task: str, op: str, payload: dict[str, object], *, deadline_ms: int |
     never loads or unloads those weights.
     """
 
+    started = time.monotonic()
     try:
         return dict(inference_backend.submit(task, op, payload, deadline_ms=deadline_ms))
     except InferenceTimeout as exc:
@@ -104,6 +113,21 @@ def _infer(task: str, op: str, payload: dict[str, object], *, deadline_ms: int |
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except InferenceError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+    finally:
+        if task.startswith("vlm_incident"):
+            stage = "incident"
+        elif task.startswith("vlm_fruit"):
+            stage = "fruit"
+        elif task.startswith("sam"):
+            stage = "sam"
+        else:
+            stage = "light"
+        observability_runtime().registry.observe(
+            "video_stage_latency",
+            (time.monotonic() - started) * 1000.0,
+            {"stage": stage},
+            help_text="Wall time per inference request in milliseconds.",
+        )
 
 
 @app.on_event("startup")
@@ -275,16 +299,24 @@ def liveness() -> dict[str, object]:
 
 @app.get("/readyz")
 def readiness() -> dict[str, object]:
-    """Readiness includes the resident model and the analytics store."""
+    """Readiness includes the resident model and the analytics store.
+
+    A camera with an open breaker is degraded, not unready: the service still
+    serves every other camera. Readiness gates new heavy work only.
+    """
 
     model_ready = inference_backend.ready() if inference_config.models else True
     store_ready = analytics_repository.health()
     ready = bool(model_ready and store_ready)
+    fleet = fleet_supervisor.status()
     return {
         "status": "ready" if ready else "not-ready",
         "ready": ready,
         "model_ready": bool(model_ready),
         "analytics_store_ready": bool(store_ready),
+        "cameras": fleet.get("cameras", 0),
+        "camera_circuit_open": fleet.get("circuitOpen", 0),
+        "profile": os.environ.get("VIDEO_ANALYTICS_PROFILE", "unknown"),
     }
 
 
@@ -297,16 +329,24 @@ def inference_status() -> dict[str, object]:
 
 @app.get("/metrics", response_class=PlainTextResponse)
 def queue_metrics_endpoint() -> str:
-    """Prometheus text exposition for bounded queues and the S3 scheduler.
+    """Prometheus text exposition for every S8 stage.
 
-    Queues register themselves when a dispatcher starts; with no dispatcher the
-    payload carries HELP/TYPE only. No high-cardinality camera labels.
+    Queue and scheduler families keep their S2/S3 names. S8 adds GPU, camera,
+    persistence, DLQ, storage-policy, and SLO-alert families. Bounded labels
+    only: queue name, fixed reason, camera id (bounded by the camera catalog),
+    and GPU index.
     """
 
     return (
         queue_metrics.render_prometheus()
         + "\n"
-        + scheduler_metrics.render_prometheus()
+        + observability_runtime().stage_metrics(
+            queue_snapshots=queue_metrics.snapshots(),
+            scheduler_metrics=scheduler_metrics,
+            inference_metrics=inference_backend,
+            fleet_snapshot=fleet_supervisor.status(),
+            publisher_snapshot=PUBLISHER_METRICS.snapshot(),
+        )
     )
 
 
