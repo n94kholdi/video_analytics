@@ -60,11 +60,25 @@ def test_postgres_backend_needs_a_dsn() -> None:
 
 
 def test_nextjs_loop_is_not_the_default_scheduler() -> None:
+    """S3 made the loop opt-in; S5 removed it. This process has no loop at all."""
+
     root = pathlib.Path(__file__).resolve().parents[3]
-    source = root / "Tarebar-Smart-Monitoring-Platform" / "src" / "instrumentation.ts"
+    app = root / "Tarebar-Smart-Monitoring-Platform" / "src"
+    source = app / "instrumentation.ts"
     if not source.exists():
         pytest.skip("Next.js app is not present in this checkout")
     text = source.read_text(encoding="utf-8")
-    assert "FRUIT_SAMPLING_SCHEDULER !== 'true'" in text
-    assert "?? 1)" not in text, "tick limit default must not be 1"
-    assert "?? 10)" in text
+    assert "fruitSamplingService" not in text
+    assert "setTimeout(loop" not in text
+    assert "video_analytics scheduler" in text
+
+    # The manual route enqueues a run; it must not await a model.
+    run_route = app / "app" / "api" / "fruit-sampling" / "run" / "route.ts"
+    route_text = run_route.read_text(encoding="utf-8")
+    assert "maxDuration = 600" not in route_text
+    assert "executeSamplingRun" not in route_text
+    assert "status: 202" in route_text
+    assert "runNow(" in route_text
+
+    # The in-process tick endpoint is gone.
+    assert not (app / "app" / "api" / "fruit-sampling" / "tick").exists()

@@ -201,7 +201,10 @@ def test_trigger_logic_is_absent_from_model_clients_and_frontend_runner():
         / "fruit-sampling"
         / "runner.ts"
     )
-    for path in (service, runner):
+    # S5 removed the frontend runner entirely; the thin route must stay clean too.
+    assert not runner.exists(), "the Next.js fruit runner was removed in S5"
+    thin_route = runner.parents[2] / "app" / "api" / "fruit-sampling" / "run" / "route.ts"
+    for path in (service, thin_route):
         assert path.exists(), path
         text = path.read_text(encoding="utf-8")
         for forbidden in (
