@@ -634,7 +634,11 @@ class VideoInsightService:
         self._load()
 
     def unload(self) -> bool:
-        """Release Qwen model weights from GPU memory so sequential pipelines can run."""
+        """Maintenance-only release of Qwen weights.
+
+        Models stay resident between jobs (S6). Callers must pass a maintenance
+        path; the API rejects per-job unload.
+        """
 
         import gc
 
@@ -1049,5 +1053,7 @@ class VideoInsightService:
         )[0].strip()
         del inputs, output, generated
         if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+            # Keep the allocator cache between jobs. Emptying it every job forces
+            # a fresh cudaMalloc, which fragments VRAM and hides a real leak (S6).
+            torch.cuda.synchronize()
         return text, elapsed

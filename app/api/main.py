@@ -35,7 +35,14 @@ from app.fleet.supervisor import fleet_supervisor
 from app.scheduler import scheduler_metrics, scheduler_runtime
 from app.management.api import rollup_worker, router as management_router
 from app.management.repository import analytics_repository
-from app.insights import VideoInsightError, VideoInsightService
+from app.insights import VideoInsightError
+from app.inference import (
+    InferenceError,
+    InferenceTimeout,
+    InferenceUnavailable,
+    build_backend,
+    load_inference_config,
+)
 from app.queue import queue_metrics
 from app.tracking.factory import available_tracker_types, public_tracker_catalog
 
@@ -51,9 +58,8 @@ SAVED_CAMERA_CONFIG_PATH = Path(
     )
 )
 MAX_UPLOAD_BYTES = int(os.environ.get("VIDEO_ANALYTICS_MAX_UPLOAD_BYTES", 1_073_741_824))
-VIDEO_INSIGHT_AUTO_RELEASE_GPU = os.environ.get(
-    "VIDEO_INSIGHT_AUTO_RELEASE_GPU", "true"
-).strip().lower() in {"1", "true", "yes", "on"}
+# S6: GPU release is a maintenance action, never a per-job step.
+INFERENCE_MAINTENANCE_TOKEN = (os.environ.get("INFERENCE_MAINTENANCE_TOKEN") or "").strip()
 ALLOWED_VIDEO_SUFFIXES = frozenset({".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v"})
 ALLOWED_IMAGE_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".webp", ".bmp"})
 manager = JobManager(
@@ -62,7 +68,8 @@ manager = JobManager(
     processing_width=int(os.environ.get("VIDEO_ANALYTICS_PROCESSING_WIDTH", "1280")),
     frame_stride=int(os.environ.get("VIDEO_ANALYTICS_FRAME_STRIDE", "10")),
 )
-video_insight_service = VideoInsightService()
+inference_config = load_inference_config()
+inference_backend = build_backend(inference_config)
 
 app = FastAPI(title="Video Analytics MVP API", version="0.1.0")
 origins = [
@@ -82,6 +89,23 @@ app.add_middleware(
 app.include_router(management_router)
 
 
+def _infer(task: str, op: str, payload: dict[str, object], *, deadline_ms: int | None = None) -> dict[str, object]:
+    """Run one job through the resident model backend.
+
+    Heavy work is remote when ``INFERENCE_VLM_URL`` is set; the light service
+    never loads or unloads those weights.
+    """
+
+    try:
+        return dict(inference_backend.submit(task, op, payload, deadline_ms=deadline_ms))
+    except InferenceTimeout as exc:
+        raise HTTPException(status_code=504, detail=str(exc)) from exc
+    except InferenceUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except InferenceError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
 @app.on_event("startup")
 async def start_analytics_store() -> None:
     analytics_repository.open()
@@ -91,14 +115,14 @@ async def start_analytics_store() -> None:
     app.state.scheduler_task = asyncio.create_task(
         asyncio.to_thread(scheduler_runtime.start)
     )
-    if os.environ.get("VIDEO_INSIGHT_PRELOAD", "false").strip().lower() in {
-        "1", "true", "yes", "on"
-    }:
-        await asyncio.to_thread(video_insight_service.preload)
+    # S6: models load once and stay resident. Warmup happens before readiness.
+    if inference_config.models:
+        await asyncio.to_thread(inference_backend.start)
 
 
 @app.on_event("shutdown")
 async def stop_analytics_store() -> None:
+    await asyncio.to_thread(inference_backend.stop)
     fleet_supervisor.stop()
     scheduler_runtime.stop()
     task = getattr(app.state, "analytics_rollup_task", None)
@@ -229,6 +253,10 @@ def health() -> dict[str, object]:
     return {
         "status": "ok" if analytical_store else "degraded",
         "analyticsStore": analytical_store,
+        "inference": {
+            "ready": inference_backend.ready(),
+            "role": inference_config.role,
+        },
         "fleet": {
             "enabled": fleet["enabled"],
             "fps": fleet["fps"],
@@ -236,6 +264,35 @@ def health() -> dict[str, object]:
             "running": fleet["running"],
         },
     }
+
+
+@app.get("/healthz")
+def liveness() -> dict[str, object]:
+    """Liveness only. A slow database or model does not restart this service."""
+
+    return {"status": "ok", "role": inference_config.role}
+
+
+@app.get("/readyz")
+def readiness() -> dict[str, object]:
+    """Readiness includes the resident model and the analytics store."""
+
+    model_ready = inference_backend.ready() if inference_config.models else True
+    store_ready = analytics_repository.health()
+    ready = bool(model_ready and store_ready)
+    return {
+        "status": "ready" if ready else "not-ready",
+        "ready": ready,
+        "model_ready": bool(model_ready),
+        "analytics_store_ready": bool(store_ready),
+    }
+
+
+@app.get("/api/v1/inference/status")
+def inference_status() -> dict[str, object]:
+    """GPU map, residency, gates, and worker health for this service."""
+
+    return {"data": {"config": inference_config.status(), "runtime": inference_backend.status()}}
 
 
 @app.get("/metrics", response_class=PlainTextResponse)
@@ -451,8 +508,7 @@ async def interpret_recorded_video(
                 window_end_seconds=window_end_seconds,
             )
             result = await asyncio.to_thread(
-                video_insight_service.interpret,
-                frames,
+                _infer, "vlm_incident", "interpret", {"frames": frames}
             )
     except VideoInsightError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
@@ -475,8 +531,7 @@ async def interpret_live_video(request: StreamVideoInsightRequest) -> dict[str, 
             sample_interval_seconds=request.interval_seconds / (request.num_frames - 1),
         )
         result = await asyncio.to_thread(
-            video_insight_service.interpret,
-            frames,
+            _infer, "vlm_incident", "interpret", {"frames": frames}
         )
     except VideoInsightError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
@@ -491,9 +546,13 @@ async def interpret_fruit_quality(
     roi_polygon: Annotated[str | None, Form()] = None,
     filter_outside_roi: Annotated[bool, Form()] = False,
     evaluate_per_fruit: Annotated[bool, Form()] = True,
-    release_gpu_after: Annotated[bool, Form()] = False,
+    release_gpu_after: Annotated[bool, Form()] = False,  # deprecated: S6 keeps models resident
 ) -> dict[str, object]:
-    """Score visible fruit freshness in one image or a sampled video, optionally on a selected ROI."""
+    """Score visible fruit freshness in one image or a sampled video, optionally on a selected ROI.
+
+    ``release_gpu_after`` is accepted for compatibility and ignored. Unloading is
+    a maintenance action, never a per-job step.
+    """
 
     suffix = Path(media.filename or "").suffix.lower()
     if suffix not in ALLOWED_IMAGE_SUFFIXES | ALLOWED_VIDEO_SUFFIXES:
@@ -524,15 +583,19 @@ async def interpret_fruit_quality(
                     extract_video_frames, media_path, num_frames=num_frames
                 )
             result = await asyncio.to_thread(
-                video_insight_service.interpret_fruit_quality,
-                frames,
-                counting_result=parsed_counting,
-                roi_polygon=parsed_roi,
-                filter_outside_roi=filter_outside_roi,
-                evaluate_per_fruit=evaluate_per_fruit,
+                _infer,
+                "vlm_fruit",
+                "interpret_fruit_quality",
+                {
+                    "frames": frames,
+                    "kwargs": {
+                        "counting_result": parsed_counting,
+                        "roi_polygon": parsed_roi,
+                        "filter_outside_roi": filter_outside_roi,
+                        "evaluate_per_fruit": evaluate_per_fruit,
+                    },
+                },
             )
-            if release_gpu_after or VIDEO_INSIGHT_AUTO_RELEASE_GPU:
-                await asyncio.to_thread(video_insight_service.unload)
     except VideoInsightError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     finally:
@@ -556,15 +619,19 @@ async def interpret_live_fruit_quality(
             sample_interval_seconds=request.interval_seconds / (request.num_frames - 1),
         )
         result = await asyncio.to_thread(
-            video_insight_service.interpret_fruit_quality,
-            frames,
-            counting_result=request.counting_result,
-            roi_polygon=request.roi_polygon,
-            filter_outside_roi=request.filter_outside_roi,
-            evaluate_per_fruit=request.evaluate_per_fruit,
+            _infer,
+            "vlm_fruit",
+            "interpret_fruit_quality",
+            {
+                "frames": frames,
+                "kwargs": {
+                    "counting_result": request.counting_result,
+                    "roi_polygon": request.roi_polygon,
+                    "filter_outside_roi": request.filter_outside_roi,
+                    "evaluate_per_fruit": request.evaluate_per_fruit,
+                },
+            },
         )
-        if request.release_gpu_after or VIDEO_INSIGHT_AUTO_RELEASE_GPU:
-            await asyncio.to_thread(video_insight_service.unload)
     except VideoInsightError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     return {"data": result}
@@ -588,11 +655,31 @@ def merge_live_fruit_quality(request: FruitQualityMergeRequest) -> dict[str, obj
 
 
 @app.post("/api/v1/gpu/release")
-async def release_insight_gpu_memory() -> dict[str, object]:
-    """Unload Qwen model from GPU memory so sequential services can allocate VRAM."""
+async def release_insight_gpu_memory(
+    x_maintenance_token: Annotated[str | None, Header(alias="X-Maintenance-Token")] = None,
+) -> dict[str, object]:
+    """Maintenance-only unload. There is no per-job unload path.
 
-    unloaded = await asyncio.to_thread(video_insight_service.unload)
-    return {"data": {"released": True, "unloaded_model": unloaded}}
+    The token is required so an ordinary request cannot drop resident weights.
+    With the heavy gateway in use, unload runs on that service, not here.
+    """
+
+    if not INFERENCE_MAINTENANCE_TOKEN:
+        raise HTTPException(
+            status_code=409,
+            detail="maintenance unload is disabled; set INFERENCE_MAINTENANCE_TOKEN",
+        )
+    if x_maintenance_token != INFERENCE_MAINTENANCE_TOKEN:
+        raise HTTPException(status_code=403, detail="invalid maintenance token")
+    from app.inference.backend import LocalBackend
+
+    if not isinstance(inference_backend, LocalBackend):
+        raise HTTPException(
+            status_code=409,
+            detail="models are hosted by the inference service; unload it there",
+        )
+    unloaded = await asyncio.to_thread(inference_backend.registry.unload_all, reason="maintenance")
+    return {"data": {"released": unloaded > 0, "unloaded_models": unloaded}}
 
 
 @app.post("/api/v1/jobs", status_code=202)
