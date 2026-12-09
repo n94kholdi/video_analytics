@@ -91,7 +91,11 @@ class IngestSettings:
         return cls(
             enabled=_flag(environment.get("VIDEO_ANALYTICS_INGEST_ENABLED"), False),
             gateway_url=(
-                environment.get("VIDEO_ANALYTICS_INGEST_URL") or DEFAULT_GATEWAY_URL
+                environment.get("VIDEO_ANALYTICS_INGEST_GATEWAY_URL")
+                # Legacy name kept for one release: it used to mean the gateway
+                # base URL here and the minute-ingest endpoint in the publisher.
+                or environment.get("VIDEO_ANALYTICS_INGEST_URL")
+                or DEFAULT_GATEWAY_URL
             ).strip(),
             decode_backend=backend,
             fps=_number(
