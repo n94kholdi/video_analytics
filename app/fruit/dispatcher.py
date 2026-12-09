@@ -103,6 +103,11 @@ class FruitDispatcher:
     _inflight: dict[str, ClaimedRun] = field(default_factory=dict)
     _manual_window: deque[float] = field(default_factory=deque)
     _lock: threading.RLock = field(default_factory=threading.RLock)
+    # Parallel mode: prepared job context per run, per-stage outcomes, and the
+    # set of runs that already wrote a final fact.
+    _prepared: dict[str, dict[str, Any]] = field(default_factory=dict)
+    _parallel_state: dict[str, dict[str, Any]] = field(default_factory=dict)
+    _finished: set[str] = field(default_factory=set)
 
     # -- sweep -------------------------------------------------------------
 
@@ -230,24 +235,87 @@ class FruitDispatcher:
         envelope = item.envelope
         stage = FruitStage.COUNT if item.queue == COUNT_QUEUE else FruitStage.QUALITY
         run_id = envelope.meta.trace_id
-        camera_id = envelope.meta.camera_id
         now = self.clock()
         with self._lock:
             claimed = self._inflight.get(run_id)
+            already_finished = run_id in self._finished
+        if already_finished:
+            # The other stage already wrote the final fact; drop the late item.
+            self.broker.ack(item)
+            return
         if claimed is None:
             self.broker.nack(item, reason="unknown_run")
             return
         profile = claimed.profile
+        expects_quality = bool(
+            claimed.run.quality_requested and profile.quality_enabled
+        )
         context: dict[str, Any] = {}
-        count_record = self.stages.get(run_id, FruitStage.COUNT)
+
         if stage is FruitStage.QUALITY:
-            if count_record is None or count_record.status is not StageStatus.SUCCEEDED:
-                self.broker.nack(item, reason="count_stage_incomplete")
-                return
-            context = dict(count_record.prediction or {})
-            context["_count_artifact_ref"] = count_record.artifact_ref
-            # The processed frame already exists; the quality stage must not store one more.
-            context.setdefault("_image", _load_artifact(count_record.artifact_ref))
+            if self.settings.parallel_stages:
+                with self._lock:
+                    state = dict(self._parallel_state.get(run_id) or {})
+                    context = dict(self._prepared.pop(run_id, {}) or {})
+                if state.get("quality_mode") == "sequential":
+                    # Prepare was unavailable: quality waited for count success.
+                    count_record = self.stages.get(run_id, FruitStage.COUNT)
+                    if (
+                        count_record is None
+                        or count_record.status is not StageStatus.SUCCEEDED
+                    ):
+                        self.broker.nack(item, reason="count_stage_incomplete")
+                        return
+                    context = dict(count_record.prediction or {})
+                    context["_count_artifact_ref"] = count_record.artifact_ref
+                    context.setdefault(
+                        "_image", _load_artifact(count_record.artifact_ref)
+                    )
+                elif not context.get("service_job_id"):
+                    self.broker.nack(item, reason="quality_prepare_missing")
+                    self._parallel_stage_done(
+                        claimed,
+                        stage,
+                        None,
+                        now,
+                        "quality stage had no prepared job",
+                    )
+                    return
+            else:
+                count_record = self.stages.get(run_id, FruitStage.COUNT)
+                if count_record is None or count_record.status is not StageStatus.SUCCEEDED:
+                    self.broker.nack(item, reason="count_stage_incomplete")
+                    return
+                context = dict(count_record.prediction or {})
+                context["_count_artifact_ref"] = count_record.artifact_ref
+                # The processed frame already exists; quality must not store one more.
+                context.setdefault("_image", _load_artifact(count_record.artifact_ref))
+        elif self.settings.parallel_stages:
+            with self._lock:
+                self._parallel_state[run_id] = {
+                    "count": None,
+                    "quality": None,
+                    "quality_expected": expects_quality,
+                    "quality_enqueued": False,
+                    "quality_mode": "sequential" if expects_quality else None,
+                }
+            if expects_quality:
+                prepared = self._prepare(claimed, now)
+                if prepared is not None:
+                    with self._lock:
+                        self._prepared[run_id] = dict(prepared)
+                        self._parallel_state[run_id]["quality_mode"] = "parallel"
+                    context.update(prepared)
+                    # Quality skips the second artifact; count stores the one image.
+                    context.pop("_skip_artifact", None)
+                    admitted = self._enqueue(claimed, FruitStage.QUALITY, now)
+                    with self._lock:
+                        state = self._parallel_state[run_id]
+                        if admitted == "accepted":
+                            state["quality_enqueued"] = True
+                        else:
+                            self._prepared.pop(run_id, None)
+                            state["quality_expected"] = False
 
         self.metrics.started += 1
         outcome = self.executor.execute(
@@ -262,6 +330,49 @@ class FruitDispatcher:
 
         if outcome.ok:
             self.broker.ack(item)
+        else:
+            message = outcome.error or f"{stage.value} failed"
+            if outcome.retryable:
+                self.broker.nack(item, reason=f"{stage.value}_retry:{message}")
+                self.metrics.count_stage(stage, "retry")
+                return
+            self.broker.nack(item, reason=f"{stage.value}_failed:{message}")
+
+        if self.settings.parallel_stages:
+            if stage is FruitStage.COUNT:
+                with self._lock:
+                    state = self._parallel_state.get(run_id)
+                if state is not None and state.get("quality_mode") == "sequential":
+                    if outcome.ok and state.get("quality_expected") and not state.get(
+                        "quality_enqueued"
+                    ):
+                        admitted = self._enqueue(claimed, FruitStage.QUALITY, now)
+                        with self._lock:
+                            state = self._parallel_state.get(run_id)
+                            if state is not None:
+                                if admitted == "accepted":
+                                    state["quality_enqueued"] = True
+                                else:
+                                    state["quality_expected"] = False
+                                    state["quality"] = {
+                                        "ok": False,
+                                        "error": "quality stage not admitted",
+                                    }
+                    elif not outcome.ok:
+                        with self._lock:
+                            state = self._parallel_state.get(run_id)
+                            if state is not None:
+                                state["quality_expected"] = False
+            self._parallel_stage_done(
+                claimed,
+                stage,
+                outcome,
+                now,
+                None if outcome.ok else (outcome.error or f"{stage.value} failed"),
+            )
+            return
+
+        if outcome.ok:
             if stage is FruitStage.COUNT:
                 if claimed.run.quality_requested and profile.quality_enabled:
                     result = self._enqueue(claimed, FruitStage.QUALITY, now)
@@ -276,18 +387,70 @@ class FruitDispatcher:
             return
 
         message = outcome.error or f"{stage.value} failed"
-        if outcome.retryable:
-            self.broker.nack(item, reason=f"{stage.value}_retry:{message}")
-            self.metrics.count_stage(stage, "retry")
-            return
-
-        self.broker.nack(item, reason=f"{stage.value}_failed:{message}")
         if stage is FruitStage.COUNT:
             self._finish(claimed, now, error=message)
         else:
             # Counting already succeeded; a missing quality verdict is a gap,
             # not a lost run. The legacy runner behaved the same way.
             self._finish(claimed, now, error=message)
+
+    def _prepare(self, claimed: ClaimedRun, now: float) -> Mapping[str, Any] | None:
+        prepare = getattr(self.executor, "prepare", None)
+        if not callable(prepare):
+            return None
+        try:
+            prepared = prepare(
+                StageRequest(
+                    profile=claimed.profile,
+                    run=claimed.run,
+                    stage=FruitStage.COUNT,
+                    now=now,
+                )
+            )
+        except Exception as exc:  # noqa: BLE001 - fall back to sequential
+            logger.warning(
+                "fruit prepare failed run=%s error=%s", claimed.run.run_id, exc
+            )
+            return None
+        return dict(prepared) if prepared else None
+
+    def _parallel_stage_done(
+        self,
+        claimed: ClaimedRun,
+        stage: FruitStage,
+        outcome: Any,
+        now: float,
+        error: str | None,
+    ) -> None:
+        run_id = claimed.run.run_id
+        key = "count" if stage is FruitStage.COUNT else "quality"
+        with self._lock:
+            state = self._parallel_state.get(run_id)
+            if state is None:
+                return
+            state[key] = {"ok": bool(outcome and outcome.ok), "error": error}
+            count_done = state["count"] is not None
+            quality_done = state["quality"] is not None or not state["quality_expected"]
+            if not (count_done and quality_done):
+                return
+            self._parallel_state.pop(run_id, None)
+            self._finished.add(run_id)
+            if len(self._finished) > 4096:
+                # Late items only need to be recognized for the current burst.
+                self._finished.clear()
+                self._finished.add(run_id)
+            count_failed = not state["count"]["ok"]
+            quality_failed = (
+                state["quality"] is not None and not state["quality"]["ok"]
+            )
+            count_error = state["count"]["error"]
+            quality_error = (
+                state["quality"]["error"] if state["quality"] is not None else None
+            )
+        final_error = count_error if count_failed else (
+            quality_error if quality_failed else None
+        )
+        self._finish(claimed, now, error=final_error)
 
     def _finish(self, claimed: ClaimedRun, now: float, error: str | None = None) -> None:
         run = claimed.run
@@ -297,6 +460,8 @@ class FruitDispatcher:
         quality_ok = quality_record is not None and quality_record.status is StageStatus.SUCCEEDED
         with self._lock:
             self._inflight.pop(run.run_id, None)
+            self._prepared.pop(run.run_id, None)
+            self._parallel_state.pop(run.run_id, None)
 
         if not count_ok:
             reason = error or (count_record.error if count_record else "count stage never ran")
@@ -305,11 +470,32 @@ class FruitDispatcher:
             self.metrics.failed += 1
             return
 
+        quality_payload = quality_record.prediction if quality_ok else None
+        if (
+            self.settings.parallel_stages
+            and quality_ok
+            and quality_payload is not None
+            and "counted_fruits_total" not in quality_payload
+        ):
+            # Quality ran before count finished, so the verdict was not merged in
+            # the stage client. Merge the two results once, here. A fallback to
+            # the sequential dependency already merged inside the client.
+            try:
+                from app.insights.service import merge_fruit_quality_with_counting
+
+                quality_payload = merge_fruit_quality_with_counting(
+                    dict(quality_payload), dict(count_record.prediction or {})
+                )
+            except Exception as exc:  # noqa: BLE001 - keep the raw verdict
+                logger.warning(
+                    "fruit merge failed run=%s error=%s", run.run_id, exc
+                )
+
         try:
             self.executor.complete(
                 run,
                 count=count_record.prediction,
-                quality=quality_record.prediction if quality_ok else None,
+                quality=quality_payload,
                 count_ref=count_record.artifact_ref,
                 quality_ref=quality_record.artifact_ref if quality_ok else None,
                 error=error,
@@ -327,6 +513,7 @@ class FruitDispatcher:
     def status(self) -> Mapping[str, Any]:
         return {
             "enabled": self.settings.enabled,
+            "stageMode": self.settings.stage_mode,
             "inflight": len(self._inflight),
             "scheduledSlots": self.settings.scheduled_slots,
             "manualReserved": self.settings.manual_reserved_slots,

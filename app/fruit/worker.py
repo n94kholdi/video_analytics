@@ -208,7 +208,22 @@ class HttpFruitStages:
 
     # -- stages ------------------------------------------------------------
 
-    def _count(self, request: StageRequest) -> StagePrediction:
+    def prepare(self, request: StageRequest) -> Mapping[str, Any]:
+        """Create the SAM job (and its pallet crop) before either stage runs.
+
+        ``fruit-pipeline`` writes ``pallet_crop.png`` synchronously inside job
+        creation, so the quality stage can score that crop while SAM counts.
+        """
+
+        job_id, job = self._create_job(request)
+        return {
+            "service_job_id": job_id,
+            "crop_box": job.get("crop_box") or [],
+            "_parallel": True,
+            "_skip_artifact": True,
+        }
+
+    def _create_job(self, request: StageRequest) -> tuple[str, Mapping[str, Any]]:
         profile = request.profile
         input_row = self._json(
             "POST",
@@ -245,6 +260,13 @@ class HttpFruitStages:
         job_id = str(job["id"])
         if job.get("input_id") != input_id or job.get("camera_id") != profile.camera_id:
             raise ValueError("captured frame does not match camera")
+        return job_id, job
+
+    def _count(self, request: StageRequest) -> StagePrediction:
+        context = dict(request.context or {})
+        job_id = str(context.get("service_job_id") or "")
+        if not job_id:
+            job_id, _job = self._create_job(request)
         completed = self._wait(job_id, request.now)
         result = completed.get("result") or {}
         frames = result.get("frames") or []
@@ -259,8 +281,11 @@ class HttpFruitStages:
             "measurement_mode": result.get("measurement_mode"),
             "size_statistics": _size_statistics(frames),
             "preview_url": result.get("preview_url"),
-            "crop_box": completed.get("crop_box") or [],
+            "crop_box": context.get("crop_box") or completed.get("crop_box") or [],
             "service_job_id": job_id,
+            # Geometry for the quality merge: distribute the ROI verdict across
+            # the fruits SAM found. No pixels, only boxes and scores.
+            "frames": frames,
         }
         return StagePrediction(payload=payload, image=image)
 
@@ -284,15 +309,19 @@ class HttpFruitStages:
             body,
             content_type=content_type,
         )
+        verdict_with_box = {**verdict, "roi_crop_box": context.get("crop_box") or []}
+        if context.get("_parallel"):
+            # count may still be running; the dispatcher merges at finish.
+            return StagePrediction(payload=verdict_with_box, image=image)
         merged = self._json(
             "POST",
             f"{self.analytics_base_url}/api/v1/fruit-quality/merge",
             {
-                "quality": {**verdict, "roi_crop_box": context.get("crop_box") or []},
+                "quality": verdict_with_box,
                 "counting_result": {
                     "fruit_count": context.get("fruit_count"),
                     "processed_frames": context.get("processed_frames"),
-                    "frames": [],
+                    "frames": context.get("frames") or [],
                 },
             },
         )
@@ -449,6 +478,14 @@ class FruitRunExecutor:
     metrics: FruitMetrics
     clock: Clock = time.time
 
+    def prepare(self, request: StageRequest) -> Mapping[str, Any] | None:
+        """Let the SAM client create the job and crop before the stages run."""
+
+        prepare = getattr(self.sam, "prepare", None)
+        if not callable(prepare):
+            return None
+        return prepare(request)
+
     def execute(self, request: StageRequest) -> StageOutcome:
         run = request.run
         stage = request.stage
@@ -491,6 +528,10 @@ class FruitRunExecutor:
                 # Quality reads the same processed pallet frame the count stage
                 # stored: one image per run, not one per stage.
                 artifact_ref = str(reuse_ref)
+            elif context.get("_skip_artifact"):
+                # Parallel quality scores the same prepared crop the count
+                # stage stores; it must not write a second image.
+                artifact_ref = None
             else:
                 artifact_ref = self.artifacts.save(
                     ProcessedArtifact(

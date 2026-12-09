@@ -12,6 +12,9 @@ import os
 from typing import Mapping
 
 _BACKENDS = frozenset({"memory", "sqlite", "postgres"})
+_STAGE_MODES = frozenset(
+    {"sequential_resident", "parallel_resident", "sequential_release"}
+)
 
 
 def _flag(value: str | None, default: bool = False) -> bool:
@@ -81,10 +84,16 @@ class FruitSettings:
     analytics_base_url: str = "http://localhost:8000"
     platform_base_url: str = "http://localhost:3000"
     finisher_secret: str = ""
+    stage_mode: str = "sequential_resident"
 
     def __post_init__(self) -> None:
         if self.backend not in _BACKENDS:
             raise ValueError(f"unknown fruit backend {self.backend!r}")
+        if self.stage_mode not in _STAGE_MODES:
+            raise ValueError(
+                f"unknown fruit stage mode {self.stage_mode!r}; "
+                f"expected one of {_STAGE_MODES}"
+            )
         if self.max_in_flight < 1:
             raise ValueError("max_in_flight must be >= 1")
         if not 0 <= self.manual_reserved_slots < self.max_in_flight:
@@ -106,6 +115,12 @@ class FruitSettings:
         """Slots the scheduled sweep may fill; manual keeps its reserve."""
 
         return self.max_in_flight - self.manual_reserved_slots
+
+    @property
+    def parallel_stages(self) -> bool:
+        """Run SAM count and Qwen quality on the same crop at the same time."""
+
+        return self.stage_mode == "parallel_resident"
 
     @classmethod
     def from_environ(cls, environ: Mapping[str, str] | None = None) -> "FruitSettings":
@@ -139,4 +154,7 @@ class FruitSettings:
             analytics_base_url=(get("ANALYTICS_BASE_URL") or "http://localhost:8000").rstrip("/"),
             platform_base_url=(get("PLATFORM_BASE_URL") or "http://localhost:3000").rstrip("/"),
             finisher_secret=get("FINISHER_SECRET") or "",
+            stage_mode=(
+                env.get("FRUIT_SAMPLING_MODE") or "sequential_resident"
+            ).strip().lower(),
         )

@@ -46,6 +46,15 @@ class FakeSam:
     fail_once: set[str] = field(default_factory=set)
     calls: list[str] = field(default_factory=list)
 
+    def prepare(self, request):  # noqa: ANN001 - test double
+        camera = request.profile.camera_id
+        return {
+            "service_job_id": f"job-{camera}",
+            "crop_box": [0, 0, 10, 10],
+            "_parallel": True,
+            "_skip_artifact": True,
+        }
+
     def run(self, request):  # noqa: ANN001 - test double
         camera = request.profile.camera_id
         self.calls.append(camera)
@@ -64,6 +73,13 @@ class FakeSam:
                 "total_observations": 10,
                 "service_job_id": f"job-{camera}",
                 "size_statistics": {"count": 10},
+                "frames": [
+                    {
+                        "fruits": [{"box": [1, 1, 5, 5]}],
+                        "image_width": 10,
+                        "image_height": 10,
+                    }
+                ],
             },
             image=image,
         )
