@@ -116,7 +116,9 @@ def test_crash_after_execution_retries_once_and_never_loses(
 
     job = store.get_job("cam-000")
     assert job is not None
-    assert job.attempts == 2
+    # A completed run resets the retry budget; the crash was already counted
+    # before the second claim.
+    assert job.attempts == 0
     assert job.owner is None
     # At-least-once: the unknown-outcome job ran twice, and it was not lost.
     assert attempted == ["cam-000", "cam-000"]

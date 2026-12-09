@@ -128,6 +128,26 @@ def test_failed_job_is_retried_once_inside_the_jitter_window(
     assert scheduler.metrics.snapshot().failed_total == 1
 
 
+def test_successful_job_never_exhausts_attempt_budget(
+    scheduler_factory, clock
+) -> None:
+    store = InMemoryLeaseStore()
+    store.upsert_job(_job("cam-steady", clock.now))
+    scheduler = scheduler_factory(store, handler=lambda job: None)
+
+    for _ in range(6):
+        scheduler.tick(clock.now)
+        assert scheduler.wait_idle(5)
+        job = store.get_job("cam-steady")
+        assert job is not None and job.enabled is True
+        clock.now = job.next_due_at + 1
+
+    job = store.get_job("cam-steady")
+    assert job is not None and job.enabled is True
+    assert job.attempts == 0
+    assert scheduler.metrics.snapshot().parked_total == 0
+
+
 def test_status_reports_capacity_and_counts(scheduler_factory, clock) -> None:
     store = InMemoryLeaseStore()
     store.upsert_job(_job("cam-1", clock.now))

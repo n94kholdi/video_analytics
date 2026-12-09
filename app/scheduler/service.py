@@ -335,7 +335,14 @@ class Scheduler:
                 )
             )
             released = self.store.release(
-                lease, next_due_at=next_due, now=finish, outcome=outcome
+                lease,
+                next_due_at=next_due,
+                now=finish,
+                outcome=outcome,
+                # The claim already counted this attempt. A completed job must
+                # start the next interval with a full retry budget, otherwise
+                # every healthy recurring job parks after max_attempts runs.
+                attempts_delta=-lease.job.attempts if outcome == "completed" else 0,
             )
             if not released:
                 self.metrics.increment("lease_lost_total")
