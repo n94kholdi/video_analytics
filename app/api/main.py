@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import json
+import logging
 import math
 from pathlib import Path
 import re
@@ -32,6 +33,7 @@ from app.api.presets import APPLICATIONS, get_application
 from app.core.config import DEFAULT_CAMERA_CONFIG_PATH, PROJECT_ROOT
 from app.geometry.config import load_camera_config
 from app.fleet.supervisor import fleet_supervisor
+from app.fruit import FruitRuntime, attach_to_scheduler, build_fruit_runtime
 from app.scheduler import scheduler_metrics, scheduler_runtime
 from app.management.api import rollup_worker, router as management_router
 from app.management.repository import analytics_repository
@@ -75,6 +77,48 @@ manager = JobManager(
 )
 inference_config = load_inference_config()
 inference_backend = build_backend(inference_config)
+
+logger = logging.getLogger(__name__)
+_fruit_runtime: FruitRuntime | None = None
+
+
+def _start_scheduler_and_fruit() -> None:
+    """Start the leased sweeps and the fruit workers that consume them.
+
+    ``VIDEO_ANALYTICS_FRUIT_SCHEDULER_ENABLED`` builds the fruit runtime;
+    ``VIDEO_ANALYTICS_SCHEDULER_ENABLED`` runs the leases. Both must be on for
+    periodic sampling. A configuration error is logged and leaves the rest of
+    the service serving instead of crashing it.
+    """
+
+    global _fruit_runtime
+    try:
+        runtime = build_fruit_runtime()
+    except Exception:  # noqa: BLE001 - sampling must degrade, not crash the API
+        logger.exception("fruit sampling runtime failed to build; periodic sampling disabled")
+        runtime = None
+    if runtime is not None:
+        _fruit_runtime = runtime
+        runtime.start()
+        logger.info("fruit sampling runtime started consumers=%d", runtime.consumers)
+    scheduler = scheduler_runtime.start(_handle_scheduler_job)
+    if runtime is not None and scheduler is not None:
+        attach_to_scheduler(scheduler, runtime, runtime.dispatcher.settings)
+    elif runtime is not None:
+        logger.warning(
+            "fruit sampling is enabled but VIDEO_ANALYTICS_SCHEDULER_ENABLED is false; "
+            "no sweep will claim profiles or queued runs"
+        )
+
+
+def _handle_scheduler_job(job: object) -> None:
+    """Route leased scheduler work. Only the fruit sweep is registered today."""
+
+    job_id = getattr(job, "job_id", "")
+    if job_id == "fruit.sweep" and _fruit_runtime is not None:
+        _fruit_runtime.handler(job)  # type: ignore[arg-type]
+        return
+    raise RuntimeError(f"no handler installed for scheduler job {job_id!r}")
 
 app = FastAPI(title="Video Analytics MVP API", version="0.1.0")
 origins = [
@@ -140,7 +184,7 @@ async def start_analytics_store() -> None:
     app.state.fleet_task = asyncio.create_task(asyncio.to_thread(fleet_supervisor.start))
     # S3: the central scheduler is opt-in. Unset/false keeps the legacy path.
     app.state.scheduler_task = asyncio.create_task(
-        asyncio.to_thread(scheduler_runtime.start)
+        asyncio.to_thread(_start_scheduler_and_fruit)
     )
     # S6: models load once and stay resident. Warmup happens before readiness.
     if inference_config.models:
@@ -151,6 +195,8 @@ async def start_analytics_store() -> None:
 async def stop_analytics_store() -> None:
     await asyncio.to_thread(inference_backend.stop)
     fleet_supervisor.stop()
+    if _fruit_runtime is not None:
+        _fruit_runtime.stop()
     scheduler_runtime.stop()
     task = getattr(app.state, "analytics_rollup_task", None)
     if task is not None:

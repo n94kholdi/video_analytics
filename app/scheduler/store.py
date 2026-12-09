@@ -325,6 +325,19 @@ class SqlLeaseStore:
         cursor.execute(sql, params)
         return cursor.fetchall()
 
+    def _bool_sql(self, value: bool) -> str:
+        """Boolean literal per dialect: Postgres has a real boolean type."""
+
+        if self.dialect == "postgres":
+            return "TRUE" if value else "FALSE"
+        return "1" if value else "0"
+
+    def _clamp_sql(self, low: int, expression: str) -> str:
+        """Scalar clamp: SQLite has ``MAX(a, b)``, Postgres needs GREATEST."""
+
+        name = "GREATEST" if self.dialect == "postgres" else "MAX"
+        return f"{name}({low}, {expression})"
+
     def _write(self, sql: str, params: tuple[Any, ...]) -> int:
         if self.dialect == "sqlite":
             self._conn.execute("BEGIN IMMEDIATE")
@@ -364,7 +377,7 @@ class SqlLeaseStore:
                         job.interval_seconds,
                         job.next_due_at,
                         payload,
-                        1 if job.enabled else 0,
+                        bool(job.enabled),
                     ),
                 )
                 return
@@ -377,7 +390,7 @@ class SqlLeaseStore:
                     job.interval_seconds,
                     job.next_due_at,
                     payload,
-                    1 if job.enabled else 0,
+                    bool(job.enabled),
                     job.job_id,
                 ),
             )
@@ -390,7 +403,7 @@ class SqlLeaseStore:
         with self._lock:
             rows = self._fetch(
                 f"SELECT {_COLUMNS} FROM {_TABLE} "
-                f"WHERE enabled = 1 AND next_due_at <= {self._p} AND owner IS NULL "
+                f"WHERE enabled = {self._bool_sql(True)} AND next_due_at <= {self._p} AND owner IS NULL "
                 f"ORDER BY next_due_at ASC, job_id ASC LIMIT {self._p}",
                 (now, max(1, int(limit))),
             )
@@ -403,7 +416,7 @@ class SqlLeaseStore:
                 f"UPDATE {_TABLE} SET owner = {self._p}, token = {self._p}, "
                 f"lease_expires_at = {self._p}, claimed_at = {self._p}, "
                 f"attempts = attempts + 1 "
-                f"WHERE job_id = {self._p} AND enabled = 1 AND next_due_at <= {self._p} "
+                f"WHERE job_id = {self._p} AND enabled = {self._bool_sql(True)} AND next_due_at <= {self._p} "
                 f"AND (owner IS NULL OR lease_expires_at IS NULL OR lease_expires_at <= {self._p})",
                 (owner, token, now + lease_seconds, now, job_id, now, now),
             )
@@ -446,7 +459,7 @@ class SqlLeaseStore:
             updated = self._write(
                 f"UPDATE {_TABLE} SET owner = NULL, token = NULL, lease_expires_at = NULL, "
                 f"next_due_at = {self._p}, last_finished_at = {self._p}, "
-                f"last_outcome = {self._p}, attempts = MAX(0, attempts + {self._p}) "
+                f"last_outcome = {self._p}, attempts = {self._clamp_sql(0, f'attempts + {self._p}')} "
                 f"WHERE job_id = {self._p} AND token = {self._p}",
                 (
                     next_due_at,
@@ -516,7 +529,7 @@ class SqlLeaseStore:
     def park(self, job_id: str, reason: str) -> None:
         with self._lock:
             self._write(
-                f"UPDATE {_TABLE} SET enabled = 0, owner = NULL, token = NULL, "
+                f"UPDATE {_TABLE} SET enabled = {self._bool_sql(False)}, owner = NULL, token = NULL, "
                 f"lease_expires_at = NULL, parked_reason = {self._p} "
                 f"WHERE job_id = {self._p}",
                 (reason, job_id),
@@ -526,7 +539,7 @@ class SqlLeaseStore:
         with self._lock:
             rows = self._fetch(
                 f"SELECT COUNT(*) FROM {_TABLE} "
-                f"WHERE enabled = 1 AND next_due_at <= {self._p} AND owner IS NULL",
+                f"WHERE enabled = {self._bool_sql(True)} AND next_due_at <= {self._p} AND owner IS NULL",
                 (now,),
             )
         return int(rows[0][0]) if rows else 0
