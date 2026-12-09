@@ -16,6 +16,7 @@ from app.core.profiles import CapacityProfile, ProfileError, load_profile
 
 TASKS: tuple[str, ...] = ("light", "sam_fruit", "vlm_incident", "vlm_fruit")
 PROCESS_ROLES: tuple[str, ...] = ("light", "sam", "vlm")
+RELEASE_POLICIES: tuple[str, ...] = ("resident", "sequential_release")
 
 # Which OS process owns each task. Light never shares a process with heavy work.
 TASK_PROCESS: Mapping[str, str] = {
@@ -116,6 +117,7 @@ class InferenceConfig:
     preload: bool
     warmup_iterations: int
     unload_after_job: bool
+    release_policy: str
     shared_gpu: bool
     vlm_url: str | None
     sample_vram: bool
@@ -170,6 +172,7 @@ class InferenceConfig:
             "preload": self.preload,
             "warmup_iterations": self.warmup_iterations,
             "unload_after_job": self.unload_after_job,
+            "release_policy": self.release_policy,
             "shared_gpu": self.shared_gpu,
             "visible_gpus": list(self.visible_gpus),
             "vlm_url": self.vlm_url,
@@ -254,12 +257,25 @@ def load_inference_config(
         raise ConfigError("no visible GPU configured; set INFERENCE_GPU_IDS")
 
     preload = _flag(env.get("INFERENCE_PRELOAD"), True)
-    unload_after_job = _flag(env.get("INFERENCE_UNLOAD_AFTER_JOB"), False)
-    if unload_after_job:
+    release_policy = (env.get("INFERENCE_RELEASE_POLICY") or "resident").strip().lower()
+    if release_policy not in RELEASE_POLICIES:
         raise ConfigError(
-            "INFERENCE_UNLOAD_AFTER_JOB is not allowed: models stay resident; "
-            "unload is a maintenance action"
+            f"INFERENCE_RELEASE_POLICY must be one of {RELEASE_POLICIES}"
         )
+    # ``INFERENCE_UNLOAD_AFTER_JOB`` is the older switch name. It opts in to the
+    # sequential policy instead of failing; the resident policy stays the default.
+    if _flag(env.get("INFERENCE_UNLOAD_AFTER_JOB"), False):
+        release_policy = "sequential_release"
+    unload_after_job = release_policy == "sequential_release"
+    if unload_after_job:
+        if role == "light":
+            raise ConfigError(
+                "sequential_release is not allowed for the light role: light stays "
+                "resident so its SLO does not include a model load"
+            )
+        # Sequential mode is lazy by definition; a startup preload would hold the
+        # heavy model and defeat the point on a small GPU.
+        preload = False
 
     incident_reserve = _int(
         env.get("INFERENCE_RESERVED_INCIDENT_SLOTS"),
@@ -361,7 +377,8 @@ def load_inference_config(
         visible_gpus=visible,
         preload=preload,
         warmup_iterations=max(1, _int(env.get("INFERENCE_WARMUP_ITERATIONS"), 1, "INFERENCE_WARMUP_ITERATIONS")),
-        unload_after_job=False,
+        unload_after_job=unload_after_job,
+        release_policy=release_policy,
         shared_gpu=shared,
         vlm_url=vlm_url,
         sample_vram=_flag(env.get("INFERENCE_SAMPLE_VRAM"), True),

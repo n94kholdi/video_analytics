@@ -38,10 +38,11 @@ class VlmAdapter:
 
     task = "vlm"
 
-    def __init__(self, service: Any, model_id: str = "qwen-vl") -> None:
+    def __init__(self, service: Any, model_id: str = "qwen-vl", *, unload_after_job: bool = False) -> None:
         self._service = service
         self.model_id = model_id
         self._loaded = False
+        self.unload_after_job = unload_after_job
 
     def load(self) -> None:
         self._service.preload()
@@ -59,7 +60,7 @@ class VlmAdapter:
         return {
             "model_id": self.model_id,
             "loaded": self._loaded,
-            "unload_after_job": False,
+            "unload_after_job": self.unload_after_job,
             "service": type(self._service).__name__,
         }
 
@@ -119,4 +120,8 @@ def build_vlm_adapter(config: InferenceConfig) -> VlmAdapter:
 
     service = VideoInsightService()
     model_id = config.model("vlm_incident").max_pixels
-    return VlmAdapter(service, model_id=f"qwen-vl-max-pixels-{model_id}")
+    return VlmAdapter(
+        service,
+        model_id=f"qwen-vl-max-pixels-{model_id}",
+        unload_after_job=config.unload_after_job,
+    )

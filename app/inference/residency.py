@@ -47,15 +47,27 @@ class ResidencyState:
 
 
 MAINTENANCE_REASONS = frozenset({"maintenance", "shutdown", "rollback", "oomsafe"})
+JOB_RELEASE_REASON = "job"
 
 
 class ResidentRegistry:
-    """Owns every model handle for one process role."""
+    """Owns every model handle for one process role.
 
-    def __init__(self, *, loader: Callable[[], Mapping[str, Any]] | None = None) -> None:
+    The default policy is resident: only a maintenance action unloads a model.
+    ``allow_job_release`` is the opt-in for ``sequential_release`` on a host
+    that cannot hold every heavy model in VRAM at once.
+    """
+
+    def __init__(
+        self,
+        *,
+        loader: Callable[[], Mapping[str, Any]] | None = None,
+        allow_job_release: bool = False,
+    ) -> None:
         self._adapters: dict[str, ModelAdapter] = {}
         self._states: dict[str, ResidencyState] = {}
         self._loader = loader
+        self.allow_job_release = allow_job_release
 
     def register(self, adapter: ModelAdapter) -> None:
         if adapter.task in self._adapters:
@@ -90,7 +102,7 @@ class ResidentRegistry:
         try:
             adapter.load()
             state.loaded_at = time.monotonic()
-            for _ in range(max(1, warmup_iterations)):
+            for _ in range(max(0, warmup_iterations)):
                 adapter.warmup()
                 state.warmup_count += 1
         except Exception as exc:  # noqa: BLE001 - state must record any failure
@@ -102,9 +114,12 @@ class ResidentRegistry:
         state.last_load_seconds = round(time.monotonic() - started, 3)
 
     def unload(self, task: str, *, reason: str) -> bool:
-        """Unload only a maintenance reason. ``job`` is rejected."""
+        """Unload a model. ``job`` is allowed only under sequential release."""
 
-        if reason not in MAINTENANCE_REASONS:
+        allowed = reason in MAINTENANCE_REASONS or (
+            self.allow_job_release and reason == JOB_RELEASE_REASON
+        )
+        if not allowed:
             raise ResidencyError(
                 f"{task}: unload reason {reason!r} is not maintenance; "
                 "models stay resident between jobs"

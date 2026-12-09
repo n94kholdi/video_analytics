@@ -40,7 +40,7 @@ def _percentile(samples: list[float], fraction: float) -> float | None:
 
 
 class JobExecutor(Protocol):
-    """Runs one job on the resident model. Must never unload after a job."""
+    """Runs one job on a model that is resident unless release is sequential."""
 
     def execute(self, task: str, op: str, payload: Mapping[str, Any]) -> Mapping[str, Any]: ...
 
@@ -135,6 +135,10 @@ class InferenceService:
         if not self.started:
             return False
         alive = all(thread.is_alive() for thread in self._dispatchers.values())
+        if self.config.unload_after_job:
+            # Sequential release keeps models cold between jobs; readiness is
+            # about the service being able to accept and load a job.
+            return alive
         return alive and all(self.executor.ready(task) for task in self.config.models)
 
     # -- jobs ---------------------------------------------------------

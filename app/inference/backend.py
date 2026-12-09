@@ -8,6 +8,7 @@ the test suite still work; it obeys the same residency and gate contract.
 from __future__ import annotations
 
 import logging
+from threading import Lock
 from typing import Any, Mapping, Protocol
 
 from app.inference.adapters import Adapter, AdapterExecutor, VlmAdapter
@@ -63,12 +64,18 @@ class RemoteBackend:
 
 
 class LocalBackend:
-    """Resident models in this process, behind the same gates."""
+    """Resident models in this process, behind the same gates.
+
+    ``release_policy=sequential_release`` loads the heavy model for one job and
+    unloads it before the next job runs. It exists for hosts that cannot hold
+    every heavy model in VRAM at once; the default stays resident.
+    """
 
     def __init__(self, config: InferenceConfig, adapters: Mapping[str, Adapter] | None = None):
         self.config = config
         self._adapters = dict(adapters) if adapters is not None else self._default_adapters()
-        self.registry = ResidentRegistry()
+        self.registry = ResidentRegistry(allow_job_release=config.unload_after_job)
+        self._submit_lock = Lock()
         for key, adapter in self._adapters.items():
             adapter.task = key
             self.registry.register(adapter)
@@ -83,7 +90,10 @@ class LocalBackend:
             if key == "vlm":
                 from app.insights import VideoInsightService
 
-                adapters[key] = VlmAdapter(VideoInsightService())
+                adapters[key] = VlmAdapter(
+                    VideoInsightService(),
+                    unload_after_job=self.config.unload_after_job,
+                )
         return adapters
 
     def start(self) -> None:
@@ -115,6 +125,10 @@ class LocalBackend:
     def ready(self) -> bool:
         if self.load_error is not None:
             return False
+        if self.config.unload_after_job:
+            # A cold model is expected under sequential release; the service can
+            # load it on the next job, so it must not make readiness flap.
+            return self._started and self.service.started
         if not self.config.preload:
             return self._started and self.service.ready()
         return self._started and self.service.ready() and self.registry.is_ready()
@@ -122,14 +136,26 @@ class LocalBackend:
     def submit(
         self, task: str, op: str, payload: Mapping[str, Any], **kwargs: Any
     ) -> Mapping[str, Any]:
-        result = self.service.submit(task, op, payload, **kwargs)
-        return dict(result.data)
+        # Sequential release serializes submit/load/execute/unload, so one job
+        # can never unload the weights a second job is using.
+        with self._submit_lock:
+            key = self.config.model(task).model_key
+            release = self.config.unload_after_job and key in self.registry.tasks()
+            if release:
+                self.registry.load(key, warmup_iterations=0)
+            try:
+                result = self.service.submit(task, op, payload, **kwargs)
+            finally:
+                if release:
+                    self.registry.unload(key, reason="job")
+            return dict(result.data)
 
     def status(self) -> Mapping[str, Any]:
         state = dict(self.service.status())
         state["residency"] = self.registry.describe()
         state["load_error"] = self.load_error
         state["kind"] = "local"
+        state["release_policy"] = self.config.release_policy
         return state
 
 

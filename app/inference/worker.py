@@ -31,7 +31,10 @@ def build_adapters(config: InferenceConfig, adapter_kind: str) -> dict[str, Adap
             adapters[key] = FakeAdapter(task=key)
             continue
         if key == "vlm":
-            adapters[key] = VlmAdapter(_local_vlm_service())
+            adapters[key] = VlmAdapter(
+                _local_vlm_service(),
+                unload_after_job=config.unload_after_job,
+            )
             continue
         raise ResidencyError(
             f"{key}: no adapter in this image; run it in its own process role"
@@ -86,11 +89,13 @@ def code_for_role(
     sender = _Sender(conn)
     try:
         adapters = build_adapters(config, adapter_kind)
-        registry = ResidentRegistry()
+        registry = ResidentRegistry(allow_job_release=config.unload_after_job)
         for key, adapter in adapters.items():
             adapter.task = key
             registry.register(adapter)
-        registry.load_all(config.warmup_iterations)
+        # Sequential release loads per job; a startup load would hold the model.
+        if not config.unload_after_job:
+            registry.load_all(config.warmup_iterations)
     except Exception as exc:  # noqa: BLE001 - parent must see the reason
         sender.send({"type": "fatal", "role": role, "error": f"{type(exc).__name__}: {exc}"})
         return 3
@@ -134,7 +139,13 @@ def code_for_role(
                 os._exit(9)
             try:
                 key = config.model(task).model_key
-                data = registry.adapter(key).execute(op, payload)
+                if config.unload_after_job and key in registry.tasks():
+                    registry.load(key, warmup_iterations=0)
+                try:
+                    data = registry.adapter(key).execute(op, payload)
+                finally:
+                    if config.unload_after_job and key in registry.tasks():
+                        registry.unload(key, reason="job")
                 reply: dict[str, Any] = {"type": "result", "id": job_id, "ok": True, "data": data}
             except BaseException as exc:  # noqa: BLE001 - per-job failure only
                 reply = {

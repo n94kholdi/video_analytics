@@ -62,3 +62,19 @@ def test_hard_crash_inside_a_job_is_reported_and_isolated(supervisor: WorkerSupe
         supervisor.execute("vlm_incident", "crash_process", {})
     assert wait_for(lambda: supervisor.ready("light"), timeout=10.0)
     assert wait_for(lambda: supervisor.ready("vlm"), timeout=30.0)
+
+
+def test_sequential_release_worker_serves_jobs_while_cold():
+    config = inference_config(
+        INFERENCE_ROLE="vlm", INFERENCE_RELEASE_POLICY="sequential_release"
+    )
+    sup = WorkerSupervisor(config, adapter_kind="fake", auto_restart=False)
+    try:
+        assert sup.start(timeout=40.0)["vlm"] is True
+        # Cold, but ready: the worker can load the model per job.
+        assert sup.ready("vlm") is True
+        for _ in range(3):
+            assert sup.execute("vlm_incident", "interpret", {"frames": [1]})["task"] == "vlm"
+        assert sup.ready("vlm") is True
+    finally:
+        sup.stop()

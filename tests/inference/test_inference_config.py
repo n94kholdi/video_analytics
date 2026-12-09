@@ -43,9 +43,20 @@ def test_env_override_tightens_but_cannot_exceed_hard_bound():
         make_config(INFERENCE_BATCH_SIZE_LIGHT="128")
 
 
-def test_per_job_unload_is_rejected():
+def test_per_job_unload_requires_explicit_sequential_policy():
+    config = make_config(INFERENCE_UNLOAD_AFTER_JOB="true")
+    assert config.release_policy == "sequential_release"
+    assert config.unload_after_job is True
+    # Sequential mode is lazy: a startup preload would defeat the point.
+    assert config.preload is False
+    assert make_config().release_policy == "resident"
     with pytest.raises(ConfigError):
-        make_config(INFERENCE_UNLOAD_AFTER_JOB="true")
+        make_config(INFERENCE_RELEASE_POLICY="sometimes")
+
+
+def test_sequential_release_is_refused_for_light_role():
+    with pytest.raises(ConfigError):
+        make_config(INFERENCE_ROLE="light", INFERENCE_RELEASE_POLICY="sequential_release")
 
 
 def test_process_env_pins_devices_relative_to_visible_set():
